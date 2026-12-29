@@ -1,6 +1,8 @@
 # hemotop
 
-My own system monitor for Apple Silicon Macs: the parts of [mactop](https://github.com/metaspartan/mactop) I like, and nothing else. Written in [Blood](https://github.com/anomalyco/blood) and C11.
+My own system monitor for Apple Silicon Macs: the parts of [mactop](https://github.com/metaspartan/mactop) I like, and nothing else.
+
+<img width="1166" height="784" alt="Hex Screenshot 2026-12-29 at 19 13 48" src="https://github.com/user-attachments/assets/c48149cc-eec3-482e-8a0d-6378250654b7" />
 
 ## Why
 
