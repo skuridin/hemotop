@@ -1,0 +1,2124 @@
+namespace hemotop.state
+
+priv fn test_info(model: str, total: i32, e: i32, p: i32, sc: i32, gpu: i32, mem_gb: u64, user: str) -> hemotop.model.StaticInfo {
+    hemotop.model.StaticInfo {
+        model_name: model.clone()
+        total_cores: total
+        e_cores: e
+        p_cores: p
+        s_cores: sc
+        gpu_cores: gpu
+        total_mem_bytes: mem_gb * 1073741824
+        current_user: user.clone()
+    }
+}
+
+priv fn m6_info() -> hemotop.model.StaticInfo {
+    test_info("Apple M6", 12, 6, 4, 2, 12, 32, "alice")
+}
+
+priv fn base_state() -> AppState {
+    new(m6_info(), 80)
+}
+
+priv fn base_state_w(width: i32) -> AppState {
+    new(m6_info(), width)
+}
+
+priv fn zero_mem() -> hemotop.model.MemSample {
+    hemotop.model.MemSample {}
+}
+
+priv fn zero_soc() -> hemotop.model.SocSample {
+    hemotop.model.SocSample {}
+}
+
+priv fn zero_nd() -> hemotop.model.NetDiskSample {
+    hemotop.model.NetDiskSample {
+        net_in_bps: 0.0
+        net_out_bps: 0.0
+        disk_read_kbs: 0.0
+        disk_write_kbs: 0.0
+        eth_speed_mbps: 0
+        volumes: []
+    }
+}
+
+priv fn mk_proc(pid: i32, user: str, mem_kib: u64, cpu_pct: f64, gpu_ms_per_s: f64, cpu_time_sec: f64, command: str) -> hemotop.model.ProcEntry {
+    hemotop.model.ProcEntry {
+        pid: pid
+        user: user.clone()
+        mem_kib: mem_kib
+        cpu_pct: cpu_pct
+        gpu_ms_per_s: gpu_ms_per_s
+        cpu_time_sec: cpu_time_sec
+        command: command.clone()
+    }
+}
+
+priv fn quit_requested(mut s: AppState, ev: hemotop.model.TtyEvent) -> bool {
+    process_event(mut s, ev, 10) is .Quit
+}
+
+priv fn three_procs() -> Vec<hemotop.model.ProcEntry> {
+    let out: Vec<hemotop.model.ProcEntry> = []
+    out.push(mk_proc(300, "bob", 51200, 5.0, 100.0, 10.0, "zsh"))
+    out.push(mk_proc(100, "alice", 10, 50.0, 0.0, 300.0, "Safari"))
+    out.push(mk_proc(200, "Charlie", 1048576, 20.0, 50.0, 100.0, "chrome"))
+    out
+}
+
+priv fn many_procs(n: i32) -> Vec<hemotop.model.ProcEntry> {
+    let out: Vec<hemotop.model.ProcEntry> = []
+    let i: i32 = 0
+    while i < n {
+        let pid = 1000 + i
+        out.push(mk_proc(pid, "alice", 10, 1.0, 0.0, 5.0, "proc${i}"))
+        i += 1
+    }
+    out
+}
+
+/// 16-process corpus with ties, mixed-case users/commands and a NaN CPU value so every
+/// sort column exercises both distinct keys and PID tie-breaks.
+priv fn parity_procs() -> Vec<hemotop.model.ProcEntry> {
+    let out: Vec<hemotop.model.ProcEntry> = []
+    out.push(mk_proc(410, "bob", 500, 12.5, 30.0, 42.0, "Safari"))
+    out.push(mk_proc(120, "Alice", 300, 12.5, 10.0, 42.0, "chrome"))
+    out.push(mk_proc(305, "alice", 700, 3.0, 30.0, 7.0, "Chrome"))
+    out.push(mk_proc(88, "Charlie", 700, 20.0, 0.0, 100.0, "zsh"))
+    out.push(mk_proc(512, "charlie", 300, 0.0, 30.0, 42.0, "ZSH"))
+    out.push(mk_proc(201, "bob", 100, 12.5, 5.0, 100.0, "alpha"))
+    out.push(mk_proc(77, "Dave", 100, 50.0, 12.0, 1.0, "Alpha"))
+    out.push(mk_proc(900, "dave", 300, 3.0, 10.0, 7.0, "beta"))
+    out.push(mk_proc(15, "Eve", 700, 20.0, 0.0, 1.0, "Beta"))
+    out.push(mk_proc(640, "eve", 100, 0.0, 5.0, 100.0, "gamma"))
+    out.push(mk_proc(333, "root", 500, 7.0, 12.0, 42.0, "Gamma"))
+    out.push(mk_proc(444, "alice", 500, 7.0, 10.0, 7.0, "delta"))
+    out.push(mk_proc(555, "bob", 500, std.f64.NAN, 5.0, 100.0, "Delta"))
+    out.push(mk_proc(18, "ALICE", 12345, 7.0, 0.0, 3600.0, "ksh"))
+    out.push(mk_proc(777, "zoe", 10, 1.0, 12.0, 0.0, "ksh"))
+    out.push(mk_proc(808, "Zoe", 10, 1.0, 12.0, 0.0, "KSH"))
+    out
+}
+
+/// Reference implementation of the original `compare_procs` used to verify sort parity.
+priv fn ref_compare(a: hemotop.model.ProcEntry, b: hemotop.model.ProcEntry, col: i32, rev: bool) -> std.Ordering {
+    let less = false
+    let equal = false
+    if col == 0 {
+        less = a.pid < b.pid
+        equal = a.pid == b.pid
+    } else if col == 1 {
+        let u1 = std.text.ascii_lower_str(a.user)
+        let u2 = std.text.ascii_lower_str(b.user)
+        less = std.text.cmp(u1, u2) is .Less
+        equal = u1 == u2
+    } else if col == 2 {
+        less = a.mem_kib > b.mem_kib
+        equal = a.mem_kib == b.mem_kib
+    } else if col == 3 {
+        let av = a.cpu_pct
+        let bv = b.cpu_pct
+        less = av > bv
+        equal = av == bv
+    } else if col == 4 {
+        let av = a.gpu_ms_per_s
+        let bv = b.gpu_ms_per_s
+        less = av > bv
+        equal = av == bv
+    } else if col == 5 {
+        let av = a.cpu_time_sec
+        let bv = b.cpu_time_sec
+        less = av > bv
+        equal = av == bv
+    } else {
+        let c1 = std.text.ascii_lower_str(a.command)
+        let c2 = std.text.ascii_lower_str(b.command)
+        less = std.text.cmp(c1, c2) is .Less
+        equal = c1 == c2
+    }
+    if equal {
+        if a.pid < b.pid {
+            .Less
+        } else if a.pid > b.pid {
+            .Greater
+        } else {
+            .Equal
+        }
+    } else if rev {
+        if less { .Greater } else { .Less }
+    } else {
+        if less { .Less } else { .Greater }
+    }
+}
+
+/// Parses the 5-char PID column of row `i` in a built view.
+/// 1-based row drawn as selected, or 0 without a selection.
+priv fn highlighted_row(v: hemotop.model.Layout5View) -> i32 {
+    let row = v.proc_top_row
+    for p in v.proc_rows {
+        if p.is_selected {
+            return row
+        }
+        row += 1
+    }
+    0
+}
+
+priv fn row_pid(v: hemotop.model.Layout5View, i: u64) -> i32 {
+    let txt = v.proc_rows[i].text[0..5].trim()
+    (std.text.parse_i64(txt) ?? -1i64).to_i32()
+}
+
+priv fn pids_of(v: hemotop.model.Layout5View) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let i: u64 = 0
+    while i < v.proc_rows.len() {
+        out.push(row_pid(v, i))
+        i += 1
+    }
+    out
+}
+
+test "new state defaults and initial view" {
+    let s = base_state()
+    assert s.selected_col == 3
+    assert !s.sort_reverse
+    assert s.selected_row == 0
+    assert s.search_text == ""
+    assert !s.search_mode
+    assert !s.is_frozen
+    assert s.power_history.len() == 500
+    assert base_state_w(640).power_history.len() == 640
+    assert base_state_w(10).power_history.len() == 500
+    assert base_state_w(-5).power_history.len() == 500
+    let v = hemotop.state.build_view(s, 80, 24)
+    assert v.main_title_right == " v0.1.0 "
+    assert v.main_bottom_center == " ↑/↓: Scroll | ←/→: Sort | /: Search | f: Freeze | q: Exit "
+    assert v.spark_max_val == 0.0
+    assert v.spark_values.len() == 22
+    assert v.spark_group_title == "0.00 W Total (Max: —)"
+    assert v.spark_inner_title == "Avg: — | Nominal"
+    assert v.proc_title == " Process List · Unavailable "
+    assert v.proc_title_bold
+    assert v.proc_header_cols.len() == 6
+    assert v.proc_rows.len() == 0
+    assert highlighted_row(v) == 0
+    assert v.proc_top_row == 1
+    assert v.ane_title == "ANE Usage: 0.00% @ 0.00 W"
+    assert v.ane_label == ""
+    assert v.ane_pct == 0
+    assert v.gpu_title == "GPU Usage: 0% (—)"
+    assert v.cpu_title == "CPU — (—)"
+    assert v.cpu_label == "—"
+    assert v.mem_title == "Mem: —"
+    assert v.model_lines.len() == 4
+    assert v.model_lines[0] == "Apple M6"
+    assert v.model_lines[1] == "12 Cores"
+    assert v.model_lines[2] == "(6E/4P/2S)"
+    assert v.model_lines[3] == "12 GPU Cores"
+}
+
+test "main title formatting and omissions" {
+    let s = base_state_w(100)
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert v.main_title_left == " hemotop  •  Apple M6  •  12C (6E+4P+2S) • 12 GPU • 32 GB "
+    assert v.main_bottom_center == " ↑/↓: Scroll | ←/→: Sort | Enter/Space: Reverse | /: Search | f: Freeze | q: Exit "
+    let s2 = new(test_info("Mac99", 8, 0, 0, 0, 0, 0, "alice"), 80)
+    let v2 = hemotop.state.build_view(s2, 80, 24)
+    assert v2.main_title_left == " hemotop  •  Mac99  •  8C "
+    let s3 = new(test_info("Mac99", 8, 0, 4, 2, 0, 16, "alice"), 80)
+    let v3 = hemotop.state.build_view(s3, 80, 24)
+    assert v3.main_title_left == " hemotop  •  Mac99  •  8C (4P+2S) • 16 GB "
+    let s4 = new(test_info("", 0, 6, 4, 0, 40, 64, "alice"), 80)
+    let v4 = hemotop.state.build_view(s4, 80, 24)
+    assert v4.main_title_left == " hemotop  •  Unknown Model  •  10C (6E+4P) • 40 GPU • 64 GB "
+    let s5 = new(test_info("M", 10, 6, 0, 2, 0, 0, "alice"), 80)
+    let v5 = hemotop.state.build_view(s5, 80, 24)
+    assert v5.main_title_left == " hemotop  •  M  •  10C (6E+2S) "
+    let s6 = new(test_info("M", 8, 0, 0, 0, 0, 1, "alice"), 80)
+    let v6 = hemotop.state.build_view(s6, 80, 24)
+    assert v6.main_title_left == " hemotop  •  M  •  8C • 1 GB "
+    let v7 = hemotop.state.build_view(s6, 63, 24)
+    assert v7.main_bottom_center == ""
+    let v8 = hemotop.state.build_view(s6, 64, 24)
+    assert v8.main_bottom_center == " ↑/↓: Scroll | ←/→: Sort | /: Search | f: Freeze | q: Exit "
+}
+
+test "CPU gauge title with sticky non-zero cluster frequencies" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.e_freq_mhz = 1200
+    soc.p_freq_mhz = 4500
+    soc.s_freq_mhz = 2300
+    soc.cpu_temp_c = 45.4
+    hemotop.state.apply_soc(mut s, soc, 12.34, zero_mem())
+    let v = hemotop.state.build_view(s, 200, 24)
+    assert v.cpu_title == "12 Cores (6E/4P/2S) 12.34% @ E1.2/P4.5/S2.3 GHz (45°C)"
+    assert v.cpu_pct == 12
+    // Idle sample: zero frequencies keep last known values; missing temperature is marked.
+    let soc2 = zero_soc()
+    soc2.e_freq_mhz = 1500
+    hemotop.state.apply_soc(mut s, soc2, 0.0, zero_mem())
+    let v2 = hemotop.state.build_view(s, 200, 24)
+    assert v2.cpu_title == "12 Cores (6E/4P/2S) 0.00% @ E1.5/P4.5/S2.3 GHz (—)"
+    assert v2.cpu_pct == 0
+    // Fresh state: no frequencies yet -> omit the "@ ... GHz" part.
+    let f = base_state()
+    let vf = hemotop.state.build_view(f, 200, 24)
+    assert vf.cpu_title == "12 Cores (6E/4P/2S) — (—)"
+    // Only P frequency present.
+    let p = base_state()
+    let socp = zero_soc()
+    socp.p_freq_mhz = 3000
+    socp.cpu_temp_c = 40.5
+    hemotop.state.apply_soc(mut p, socp, 99.9, zero_mem())
+    let vp = hemotop.state.build_view(p, 200, 24)
+    assert vp.cpu_title == "12 Cores (6E/4P/2S) 99.90% @ P3.0 GHz (41°C)"
+}
+
+test "GPU gauge title and percent" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.gpu_active_pct = 53.9
+    soc.gpu_freq_mhz = 1120
+    soc.gpu_temp_c = 62.4
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert v.gpu_title == "GPU Usage: 53% @ 1120 MHz (62°C)"
+    assert v.gpu_pct == 53
+    let soc2 = zero_soc()
+    soc2.gpu_active_pct = 100.0
+    soc2.gpu_freq_mhz = 1500
+    hemotop.state.apply_soc(mut s, soc2, 0.0, zero_mem())
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert v2.gpu_title == "GPU Usage: 100% @ 1500 MHz (—)"
+    assert v2.gpu_pct == 100
+}
+
+test "ANE power tier: latches once positive watts are seen" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.ane_w = 0.8
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert s.ane_watts_seen
+    assert !s.ane_bw_mode
+    assert v.ane_title == "ANE Usage: 10.00% @ 0.80 W"
+    assert v.ane_label == ""
+    assert v.ane_pct == 10
+    assert v.power_lines[1].starts_with("ANE: 0.80 W | DRAM:")
+    // Later zero-watt samples with active%/bandwidth stay in the power tier.
+    let soc2 = zero_soc()
+    soc2.ane_active_pct = 55.0
+    soc2.ane_bw_gb_s = 3.0
+    hemotop.state.apply_soc(mut s, soc2, 0.0, zero_mem())
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert s.ane_watts_seen
+    assert !s.ane_bw_mode
+    assert s.max_ane_bw_seen == 0.0
+    assert v2.ane_title == "ANE Usage: 0.00% @ 0.00 W"
+    assert v2.ane_label == ""
+    assert v2.ane_pct == 0
+    // Power is clamped to 100% at 8 W and above.
+    let soc3 = zero_soc()
+    soc3.ane_w = 12.0
+    hemotop.state.apply_soc(mut s, soc3, 0.0, zero_mem())
+    let v3 = hemotop.state.build_view(s, 100, 24)
+    assert v3.ane_title == "ANE Usage: 100.00% @ 12.00 W"
+    assert v3.ane_pct == 100
+    // Implausible wattage (> 1000 W) is treated as 0 W on a fresh state (no watts latch).
+    let fresh = base_state()
+    let bad = zero_soc()
+    bad.ane_w = 1001.0
+    hemotop.state.apply_soc(mut fresh, bad, 0.0, zero_mem())
+    assert !fresh.ane_watts_seen
+    assert fresh.soc.ane_w == 0.0
+}
+
+test "ANE exclave tier: ON/idle without latching bandwidth mode" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.ane_exclave = true
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert !s.ane_watts_seen
+    assert !s.ane_bw_mode
+    assert !s.ane_bw_mode_latched
+    assert v.ane_title == "ANE: idle"
+    assert v.ane_label == "idle"
+    assert v.ane_pct == 0
+    let soc2 = zero_soc()
+    soc2.ane_exclave = true
+    soc2.ane_active_pct = 0.4
+    soc2.ane_bw_gb_s = 2.0
+    hemotop.state.apply_soc(mut s, soc2, 0.0, zero_mem())
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert !s.ane_bw_mode
+    assert !s.ane_bw_mode_latched
+    assert s.max_ane_bw_seen == 0.0
+    assert v2.ane_title == "ANE: ON"
+    assert v2.ane_label == "ON"
+    assert v2.ane_pct == 100
+    assert v2.power_lines[1].starts_with("ANE: 0.00 W | DRAM:")
+    let soc3 = zero_soc()
+    soc3.ane_exclave = true
+    hemotop.state.apply_soc(mut s, soc3, 0.0, zero_mem())
+    let v3 = hemotop.state.build_view(s, 100, 24)
+    assert v3.ane_title == "ANE: idle"
+    assert v3.ane_label == "idle"
+    assert v3.ane_pct == 0
+}
+
+test "ANE powered tier: powered/idle from clamped active duty" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.ane_powered = true
+    soc.ane_active_pct = 60.0
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert !s.ane_bw_mode
+    assert !s.ane_bw_mode_latched
+    assert v.ane_title == "ANE powered"
+    assert v.ane_label == "powered"
+    assert v.ane_pct == 60
+    let soc2 = zero_soc()
+    soc2.ane_powered = true
+    soc2.ane_active_pct = 0.0
+    hemotop.state.apply_soc(mut s, soc2, 0.0, zero_mem())
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert v2.ane_title == "ANE idle"
+    assert v2.ane_label == "idle"
+    assert v2.ane_pct == 0
+    let soc3 = zero_soc()
+    soc3.ane_powered = true
+    soc3.ane_active_pct = 150.0
+    hemotop.state.apply_soc(mut s, soc3, 0.0, zero_mem())
+    let v3 = hemotop.state.build_view(s, 100, 24)
+    assert v3.ane_title == "ANE powered"
+    assert v3.ane_label == "powered"
+    assert v3.ane_pct == 100
+    let soc4 = zero_soc()
+    soc4.ane_powered = true
+    soc4.ane_active_pct = -20.0
+    hemotop.state.apply_soc(mut s, soc4, 0.0, zero_mem())
+    let v4 = hemotop.state.build_view(s, 100, 24)
+    assert v4.ane_title == "ANE idle"
+    assert v4.ane_label == "idle"
+    assert v4.ane_pct == 0
+}
+
+test "ANE PMP residency latches bandwidth label mode when watts are zero" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.ane_active_pct = 37.5
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert s.ane_bw_mode_latched
+    assert s.ane_bw_mode
+    assert !s.ane_watts_seen
+    assert v.ane_title == "ANE Usage: ~38% @ 0.00 GB/s"
+    assert v.ane_label == ""
+    assert v.ane_pct == 37
+    assert v.power_lines[1] == "ANE: — | DRAM: 0.00 W"
+    // Idle afterwards keeps the latched bandwidth label form.
+    let soc2 = zero_soc()
+    hemotop.state.apply_soc(mut s, soc2, 0.0, zero_mem())
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert s.ane_bw_mode
+    assert v2.ane_title == "ANE Usage: ~0% @ 0.00 GB/s"
+    assert v2.ane_label == ""
+    assert v2.ane_pct == 0
+    assert v2.power_lines[1] == "ANE: — | DRAM: 0.00 W"
+    // Positive watts later switch back to the power tier.
+    let soc3 = zero_soc()
+    soc3.ane_w = 4.0
+    hemotop.state.apply_soc(mut s, soc3, 0.0, zero_mem())
+    let v3 = hemotop.state.build_view(s, 100, 24)
+    assert s.ane_watts_seen
+    assert !s.ane_bw_mode
+    assert v3.ane_title == "ANE Usage: 50.00% @ 4.00 W"
+    assert v3.ane_label == ""
+    assert v3.ane_pct == 50
+    assert v3.power_lines[1].starts_with("ANE: 4.00 W | DRAM:")
+}
+
+test "ANE bandwidth tier: 4 GB/s floor, adaptive max with 3% ratchet, clamp" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.ane_bw_gb_s = 2.0
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert s.ane_bw_mode_latched
+    assert s.ane_bw_mode
+    assert s.max_ane_bw_seen == 2.0
+    assert v.ane_title == "ANE Usage: ~50% @ 2.00 GB/s"
+    assert v.ane_label == ""
+    assert v.ane_pct == 50
+    // 6.0 GB/s > 2.0 * 1.03 -> new session max; scales to 100%.
+    let soc2 = zero_soc()
+    soc2.ane_bw_gb_s = 6.0
+    hemotop.state.apply_soc(mut s, soc2, 0.0, zero_mem())
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert s.max_ane_bw_seen == 6.0
+    assert v2.ane_title == "ANE Usage: ~100% @ 6.00 GB/s"
+    assert v2.ane_pct == 100
+    // 6.15 <= 6.0 * 1.03 (6.18): session max stays 6.0 and the percentage clamps at 100.
+    let soc3 = zero_soc()
+    soc3.ane_bw_gb_s = 6.15
+    hemotop.state.apply_soc(mut s, soc3, 0.0, zero_mem())
+    let v3 = hemotop.state.build_view(s, 100, 24)
+    assert s.max_ane_bw_seen == 6.0
+    assert v3.ane_title == "ANE Usage: ~100% @ 6.15 GB/s"
+    assert v3.ane_pct == 100
+    // 6.5 > 6.18: ratchets up.
+    let soc4 = zero_soc()
+    soc4.ane_bw_gb_s = 6.5
+    hemotop.state.apply_soc(mut s, soc4, 0.0, zero_mem())
+    assert s.max_ane_bw_seen == 6.5
+    // 3.25 / 6.5 = 50%.
+    let soc5 = zero_soc()
+    soc5.ane_bw_gb_s = 3.25
+    hemotop.state.apply_soc(mut s, soc5, 0.0, zero_mem())
+    let v5 = hemotop.state.build_view(s, 100, 24)
+    assert s.max_ane_bw_seen == 6.5
+    assert v5.ane_title == "ANE Usage: ~50% @ 3.25 GB/s"
+    assert v5.ane_pct == 50
+    // Idle keeps bandwidth label mode via the latch.
+    let soc6 = zero_soc()
+    hemotop.state.apply_soc(mut s, soc6, 0.0, zero_mem())
+    let v6 = hemotop.state.build_view(s, 100, 24)
+    assert s.ane_bw_mode
+    assert v6.ane_title == "ANE Usage: ~0% @ 0.00 GB/s"
+    assert v6.ane_pct == 0
+}
+
+test "ANE dead energy counters latch bandwidth mode" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.dead_energy_counters = true
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert s.ane_bw_mode_latched
+    assert s.ane_bw_mode
+    assert v.ane_title == "ANE Usage: ~0% @ 0.00 GB/s"
+    assert v.ane_label == ""
+    assert v.ane_pct == 0
+    // Exclave pre-empts the bandwidth label even with the latch set.
+    let soc2 = zero_soc()
+    soc2.dead_energy_counters = true
+    soc2.ane_exclave = true
+    soc2.ane_active_pct = 30.0
+    hemotop.state.apply_soc(mut s, soc2, 0.0, zero_mem())
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert !s.ane_bw_mode
+    assert v2.ane_title == "ANE: ON"
+    assert v2.ane_label == "ON"
+    assert v2.ane_pct == 100
+    // Non-exclave idle sample reveals the still-latched bandwidth mode.
+    let soc3 = zero_soc()
+    hemotop.state.apply_soc(mut s, soc3, 0.0, zero_mem())
+    let v3 = hemotop.state.build_view(s, 100, 24)
+    assert s.ane_bw_mode
+    assert v3.ane_title == "ANE Usage: ~0% @ 0.00 GB/s"
+}
+
+test "memory gauge title and percent" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.dram_bw_gb_s = 42.75
+    let mem = hemotop.model.MemSample {
+        total_bytes: 8 * 1073741824
+        used_bytes: 2 * 1073741824
+        swap_total_bytes: 2 * 1073741824
+        swap_used_bytes: 536870912
+        uptime_sec: 90061
+    }
+    hemotop.state.apply_soc(mut s, soc, 0.0, mem)
+    let v = hemotop.state.build_view(s, 200, 24)
+    assert v.mem_title == "Mem: 2.00 GB / 8.00 GB (Swap: 0.50/2.00 GB) BW: 42.8 GB/s"
+    assert v.mem_pct == 25
+    let soc2 = zero_soc()
+    soc2.dram_bw_gb_s = 0.0
+    hemotop.state.apply_soc(mut s, soc2, 0.0, zero_mem())
+    let v2 = hemotop.state.build_view(s, 200, 24)
+    assert v2.mem_title == "Mem: —"
+    assert v2.mem_pct == 0
+    let mem3 = hemotop.model.MemSample {
+        total_bytes: 1000
+        used_bytes: 2000
+        swap_total_bytes: 0
+        swap_used_bytes: 0
+        uptime_sec: 0
+    }
+    hemotop.state.apply_soc(mut s, zero_soc(), 0.0, mem3)
+    let v3 = hemotop.state.build_view(s, 200, 24)
+    assert v3.mem_pct == 100
+}
+
+test "network and disk lines with link speed and volumes" {
+    let s = base_state()
+    let nd = zero_nd()
+    nd.net_out_bps = 1536.0
+    nd.net_in_bps = 1048576.0
+    nd.disk_read_kbs = 0.0
+    nd.disk_write_kbs = 1400.0
+    nd.eth_speed_mbps = 0
+    nd.volumes.push(hemotop.model.VolumeInfo {
+        name: "Mac HD"
+        total_bytes: 1000000000000
+        used_bytes: 400200000000
+        avail_bytes: 599800000000
+    })
+    nd.volumes.push(hemotop.model.VolumeInfo {
+        name: "Data"
+        total_bytes: 1000000000
+        used_bytes: 500000000
+        avail_bytes: 500000000
+    })
+    nd.volumes.push(hemotop.model.VolumeInfo {
+        name: "Ext"
+        total_bytes: 2000
+        used_bytes: 1234
+        avail_bytes: 766
+    })
+    nd.volumes.push(hemotop.model.VolumeInfo {
+        name: "Fourth"
+        total_bytes: 4000000000
+        used_bytes: 1000000000
+        avail_bytes: 3000000000
+    })
+    hemotop.state.apply_net_disk(mut s, move nd)
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert v.net_disk_lines.len() == 5
+    assert v.net_disk_lines[0] == "Net: ↑ 1.5KB/s ↓ 1.0MB/s"
+    assert v.net_disk_lines[1] == "I/O: R 0.0B/s W 1.4MB/s"
+    assert v.net_disk_lines[2] == "Mac HD: 400.2GB/1.0TB (599.8GB free)"
+    assert v.net_disk_lines[3] == "Data: 500.0MB/1.0GB (500.0MB free)"
+    assert v.net_disk_lines[4] == "Ext: 1.2KB/2.0KB (766.0B free)"
+    // Link speed present.
+    let nd2 = zero_nd()
+    nd2.net_out_bps = 1536.0
+    nd2.net_in_bps = 1048576.0
+    nd2.eth_speed_mbps = 2500
+    hemotop.state.apply_net_disk(mut s, move nd2)
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert v2.net_disk_lines.len() == 2
+    assert v2.net_disk_lines[0] == "Net (2.5GbE): ↑ 1.5KB/s ↓ 1.0MB/s"
+    let narrow = build_view(s, 80, 24)
+    assert narrow.net_disk_lines[0] == "Net: ↑ 1.5KB/s ↓ 1.0MB/s"
+    assert v2.net_disk_lines[1] == "I/O: R 0.0B/s W 0.0B/s"
+    // Non-finite and negative rates sanitize cleanly.
+    let nd3 = zero_nd()
+    nd3.net_in_bps = std.f64.NAN
+    nd3.net_out_bps = std.f64.INFINITY
+    nd3.disk_read_kbs = std.f64.NEG_INFINITY
+    nd3.disk_write_kbs = std.f64.NAN
+    hemotop.state.apply_net_disk(mut s, move nd3)
+    let v3 = hemotop.state.build_view(s, 100, 24)
+    assert v3.net_disk_lines[0] == "Net: ↑ — ↓ —"
+    assert v3.net_disk_lines[1] == "I/O: R — W —"
+}
+
+test "network and disk lines show Wi-Fi link state" {
+    let s = base_state()
+    let nd = zero_nd()
+    nd.net_out_bps = 1536.0
+    nd.net_in_bps = 1048576.0
+    nd.disk_read_kbs = 0.0
+    nd.disk_write_kbs = 0.0
+    nd.eth_speed_mbps = -1
+    hemotop.state.apply_net_disk(mut s, move nd)
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert v.net_disk_lines.len() == 2
+    assert v.net_disk_lines[0] == "Net (Wi-Fi): ↑ 1.5KB/s ↓ 1.0MB/s"
+    assert v.net_disk_lines[1] == "I/O: R 0.0B/s W 0.0B/s"
+}
+
+test "Apple Silicon model lines follow exact mactop branches" {
+    let s1 = new(test_info("M1", 12, 0, 8, 4, 0, 16, "alice"), 80)
+    let v1 = hemotop.state.build_view(s1, 100, 40)
+    assert v1.model_lines.len() == 5
+    assert v1.model_lines[0] == "M1"
+    assert v1.model_lines[1] == "12 Cores"
+    assert v1.model_lines[2] == "8 P-Cores"
+    assert v1.model_lines[3] == "4 S-Cores"
+    assert v1.model_lines[4] == "? GPU Cores"
+    let s2 = new(test_info("M2", 10, 6, 4, 0, 40, 16, "alice"), 80)
+    let v2 = hemotop.state.build_view(s2, 100, 40)
+    assert v2.model_lines.len() == 5
+    assert v2.model_lines[1] == "10 Cores"
+    assert v2.model_lines[2] == "6 E-Cores"
+    assert v2.model_lines[3] == "4 P-Cores"
+    assert v2.model_lines[4] == "40 GPU Cores"
+    let s3 = new(test_info("M3", 8, 0, 8, 0, 10, 16, "alice"), 80)
+    let v3 = hemotop.state.build_view(s3, 100, 40)
+    assert v3.model_lines.len() == 4
+    assert v3.model_lines[1] == "8 Cores"
+    assert v3.model_lines[2] == "8 P-Cores"
+    assert v3.model_lines[3] == "10 GPU Cores"
+    let s4 = new(test_info("M4", 8, 6, 0, 2, 0, 16, "alice"), 80)
+    let v4 = hemotop.state.build_view(s4, 100, 40)
+    assert v4.model_lines.len() == 6
+    assert v4.model_lines[1] == "8 Cores"
+    assert v4.model_lines[2] == "6 E-Cores"
+    assert v4.model_lines[3] == "0 P-Cores"
+    assert v4.model_lines[4] == "2 S-Cores"
+    assert v4.model_lines[5] == "? GPU Cores"
+    let s5 = new(test_info("", 8, 0, 8, 0, 0, 16, "alice"), 80)
+    let v5 = hemotop.state.build_view(s5, 100, 40)
+    assert v5.model_lines[0] == "Unknown Model"
+}
+
+test "power lines and normalization: system vs components" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.cpu_w = 5.0
+    soc.gpu_w = 2.0
+    soc.gpu_sram_w = 1.0
+    soc.ane_w = 0.5
+    soc.dram_w = 1.5
+    soc.system_w = 15.0
+    let mem = hemotop.model.MemSample {
+        total_bytes: 8 * 1073741824
+        used_bytes: 1073741824
+        swap_total_bytes: 0
+        swap_used_bytes: 0
+        uptime_sec: 90061
+    }
+    hemotop.state.apply_soc(mut s, soc, 0.0, mem)
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert v.power_lines.len() == 6
+    assert v.power_lines[0] == "CPU: 5.00 W | GPU: 3.00 W"
+    assert v.power_lines[1] == "ANE: 0.50 W | DRAM: 1.50 W"
+    assert v.power_lines[2] == "System: 5.00 W"
+    assert v.power_lines[3] == "Total: 15.00 W"
+    assert v.power_lines[4] == "Thermals: Nominal"
+    assert v.power_lines[5] == "Uptime: 1d01h01m01s"
+    // System below component sum: Total = components, System = 0.
+    let soc2 = zero_soc()
+    soc2.cpu_w = 4.0
+    soc2.gpu_w = 2.0
+    soc2.gpu_sram_w = 1.0
+    soc2.ane_w = 1.0
+    soc2.dram_w = 2.0
+    soc2.system_w = 4.0
+    hemotop.state.apply_soc(mut s, soc2, 0.0, zero_mem())
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert v2.power_lines[2] == "System: 0.00 W"
+    assert v2.power_lines[3] == "Total: 10.00 W"
+    assert v2.power_lines[0] == "CPU: 4.00 W | GPU: 3.00 W"
+    assert v2.power_lines[1] == "ANE: 1.00 W | DRAM: 2.00 W"
+    // Plausible power clamp: negative, >1000 and non-finite fields read as 0 W.
+    let soc3 = zero_soc()
+    soc3.cpu_w = 3.0
+    soc3.gpu_w = -5.0
+    soc3.gpu_sram_w = 1500.0
+    soc3.ane_w = std.f64.NAN
+    soc3.dram_w = std.f64.INFINITY
+    soc3.system_w = 1001.0
+    hemotop.state.apply_soc(mut s, soc3, 0.0, zero_mem())
+    let v3 = hemotop.state.build_view(s, 100, 24)
+    assert v3.power_lines[0] == "CPU: 3.00 W | GPU: 0.00 W"
+    assert v3.power_lines[1] == "ANE: 0.00 W | DRAM: 0.00 W"
+    assert v3.power_lines[2] == "System: —"
+    assert v3.power_lines[3] == "Total: 3.00 W"
+}
+
+test "thermal state labels" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.thermal_level = 0
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    assert hemotop.state.build_view(s, 100, 24).power_lines[4] == "Thermals: Nominal"
+    assert hemotop.state.build_view(s, 100, 24).spark_inner_title == "Avg: 0.00 W | Nominal"
+    soc.thermal_level = 1
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    assert hemotop.state.build_view(s, 100, 24).power_lines[4] == "Thermals: Moderate"
+    soc.thermal_level = 2
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    assert hemotop.state.build_view(s, 100, 24).power_lines[4] == "Thermals: Heavy"
+    soc.thermal_level = 3
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    assert hemotop.state.build_view(s, 100, 24).power_lines[4] == "Thermals: Trapping"
+    soc.thermal_level = 4
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    assert hemotop.state.build_view(s, 100, 24).power_lines[4] == "Thermals: Sleeping"
+    soc.thermal_level = 7
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert v.power_lines[4] == "Thermals: Unknown"
+    assert v.spark_inner_title == "Avg: 0.00 W | Unknown"
+}
+
+test "optional fan, battery and power supply lines" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.fan_count = 1
+    soc.fan0_rpm = 1200
+    soc.fan0_readable = true
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert v.power_lines.len() == 7
+    assert v.power_lines[6] == "Fan: 1200 RPM"
+    let soc2 = zero_soc()
+    soc2.fan_count = 2
+    soc2.fan0_rpm = 1200
+    soc2.fan0_readable = true
+    soc2.fan1_rpm = 1500
+    soc2.fan1_readable = true
+    soc2.has_battery = true
+    soc2.battery_pct = 87
+    soc2.battery_charging = true
+    soc2.battery_power_w = -45.23
+    soc2.adapter_watts = 96
+    soc2.power_source = "AC Power"
+    hemotop.state.apply_soc(mut s, soc2, 0.0, zero_mem())
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert v2.power_lines.len() == 9
+    assert v2.power_lines[6] == "Fans: 1200 / 1500 RPM"
+    assert v2.power_lines[7] == "Battery: 87% (charging, 45.2 W)"
+    assert v2.power_lines[8] == "Power Supply: 96 W (AC Power)"
+    // Unreadable fans are omitted; second fan readable alone -> singular Fan line.
+    let soc3 = zero_soc()
+    soc3.fan_count = 2
+    soc3.fan0_readable = false
+    soc3.fan1_rpm = 900
+    soc3.fan1_readable = true
+    soc3.has_battery = true
+    soc3.battery_pct = 50
+    soc3.on_ac_power = true
+    soc3.power_source = "Battery Power"
+    hemotop.state.apply_soc(mut s, soc3, 0.0, zero_mem())
+    let v3 = hemotop.state.build_view(s, 100, 24)
+    assert v3.power_lines.len() == 9
+    assert v3.power_lines[6] == "Fan: 900 RPM"
+    assert v3.power_lines[7] == "Battery: 50% (AC)"
+    assert v3.power_lines[8] == "Power Supply: Battery Power"
+    // Battery discharging; no adapter -> power_source-only supply line.
+    let soc4 = zero_soc()
+    soc4.has_battery = true
+    soc4.battery_pct = 42
+    soc4.battery_charging = false
+    soc4.on_ac_power = false
+    soc4.battery_power_w = 12.34
+    soc4.power_source = "Battery Power"
+    hemotop.state.apply_soc(mut s, soc4, 0.0, zero_mem())
+    let v4 = hemotop.state.build_view(s, 100, 24)
+    assert v4.power_lines.len() == 8
+    assert v4.power_lines[6] == "Battery: 42% (on battery, 12.3 W)"
+    assert v4.power_lines[7] == "Power Supply: Battery Power"
+    // No optional hardware -> no extra lines; adapter only.
+    let soc5 = zero_soc()
+    soc5.adapter_watts = 140
+    hemotop.state.apply_soc(mut s, soc5, 0.0, zero_mem())
+    let v5 = hemotop.state.build_view(s, 100, 24)
+    assert v5.power_lines.len() == 7
+    assert v5.power_lines[6] == "Power Supply: 140 W"
+    let soc6 = zero_soc()
+    soc6.fan_count = 2
+    soc6.fan0_readable = false
+    soc6.fan1_readable = false
+    hemotop.state.apply_soc(mut s, soc6, 0.0, zero_mem())
+    let v6 = hemotop.state.build_view(s, 100, 24)
+    assert v6.power_lines.len() == 7
+    assert v6.power_lines[6] == "Fan: —"
+}
+
+test "raw power window scales to the whole history and counts measured zeros" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.system_w = 5.0
+    apply_soc(mut s, soc, 0.0, zero_mem())
+    soc.system_w = 50.0
+    apply_soc(mut s, soc, 0.0, zero_mem())
+    let v = build_view(s, 100, 24)
+    assert v.spark_max_val == 50.0
+    assert v.spark_group_title == "50.00 W · Max 50.00 W"
+    assert v.spark_inner_title == "Avg: 27.50 W | Nominal"
+    let n = v.spark_values.len()
+    assert n == 28
+    assert v.spark_values[n - 2] == 5.0 && v.spark_values[n - 1] == 50.0
+    apply_soc(mut s, zero_soc(), 0.0, zero_mem())
+    let (values, peak, avg) = power_window(s, 2)
+    assert values[0] == 50.0 && values[1] == 0.0
+    assert peak == 50.0 && avg == 55.0 / 3.0
+    let tiny = build_view(s, 1, 1)
+    assert tiny.spark_values.len() == 0
+}
+
+test "a spike keeps its scale after scrolling out of view" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.system_w = 20.0
+    apply_soc(mut s, soc, 0.0, zero_mem())
+    soc.system_w = 3.5
+    for i in 0..100 {
+        apply_soc(mut s, soc, 0.0, zero_mem())
+    }
+    let v = build_view(s, 100, 24)
+    for w in v.spark_values {
+        assert w == 3.5
+    }
+    assert v.spark_max_val == 20.0
+    assert v.spark_group_title == "3.50 W Total (Max: 20.00 W)"
+}
+
+test "power ring wraps and expires old peaks" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.system_w = 100.0
+    apply_soc(mut s, soc, 0.0, zero_mem())
+    soc.system_w = 5.0
+    for i in 0..499 {
+        apply_soc(mut s, soc, 0.0, zero_mem())
+    }
+    assert s.power_next == 0
+    soc.system_w = 10.0
+    apply_soc(mut s, soc, 0.0, zero_mem())
+    let (values, peak, avg) = power_window(s, 600)
+    assert values.len() == 500 && values[0] == 5.0 && values[499] == 10.0
+    assert peak == 10.0 && avg == 5.01
+}
+
+test "missing IOReport leaves gaps and retains independent SMC readings" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.ioreport_available = false
+    soc.gpu_temp_c = 42.0
+    apply_soc(mut s, soc, 20.0, zero_mem())
+    let v = build_view(s, 100, 24)
+    assert v.gpu_title == "GPU Usage: — (42°C)"
+    assert v.ane_label == "—" && v.gpu_label == "—"
+    assert v.power_lines[0] == "CPU: — | GPU: —"
+    assert v.power_lines[3] == "Total: —"
+    assert v.spark_inner_title == "Avg: — | Nominal"
+    soc.system_w = 12.0
+    apply_soc(mut s, soc, 20.0, zero_mem())
+    let (values, peak, avg) = power_window(s, 2)
+    assert values[0] < 0.0 && values[1] == 12.0
+    assert peak == 12.0 && avg == 12.0
+    assert build_view(s, 100, 24).power_lines[3] == "Total: 12.00 W"
+}
+
+test "process row formatting matches 7-column layout widths" {
+    let s = base_state()
+    hemotop.state.apply_processes(mut s, move three_procs())
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert v.proc_rows.len() == 3
+    // Default sort: CPU descending -> pids 100, 200, 300.
+    assert v.proc_rows[0].text == "  100 alice       10K  50.0%   0.0%       5m00s Safari"
+    assert v.proc_rows[1].text == "  200 Charlie    1.0G  20.0%   5.0%       1m40s chrome"
+    assert v.proc_rows[2].text == "  300 bob         50M   5.0%  10.0%       0m10s zsh"
+    // Flags: current user "alice" -> only pid 100 is current user; nothing selected initially.
+    assert v.proc_rows[0].is_current_user
+    assert !v.proc_rows[1].is_current_user
+    assert !v.proc_rows[2].is_current_user
+    assert !v.proc_rows[0].is_selected && !v.proc_rows[1].is_selected && !v.proc_rows[2].is_selected
+    // Selecting row 2 marks the second displayed row.
+    s.selected_row = 2
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert !v2.proc_rows[0].is_selected
+    assert v2.proc_rows[1].is_selected
+    assert !v2.proc_rows[2].is_selected
+    assert highlighted_row(v2) == 2
+    // Trailing spaces / long commands / non-ASCII commands are truncated char-safely.
+    let long_cmd = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ" // 46 chars
+    let uni_cmd = "日本語日本語" // 6 chars
+    let s2 = new(test_info("M", 8, 0, 8, 0, 0, 16, "root"), 100)
+    let list: Vec<hemotop.model.ProcEntry> = []
+    list.push(mk_proc(1, "verylongusername", 0, 0.0, 0.0, 0.0, long_cmd))
+    list.push(mk_proc(2, "bob", 1073741824, 123.4, 1234.0, 90061.0, uni_cmd))
+    hemotop.state.apply_processes(mut s2, move list)
+    let v3 = hemotop.state.build_view(s2, 100, 24)
+    // Sorted by CPU descending: pid 2 (123.4%) first, pid 1 (0.0%) second.
+    assert pids_of(v3) == [2, 1]
+    // term_w=100 -> panel inner width 57 -> CMD width 9; long command truncated to 8 chars + "…";
+    // the 16-char user name is truncated to "verylon…" (8 columns).
+    assert v3.proc_rows[1].text == "    1 verylon…     0K   0.0%   0.0%       0m00s abcdefgh…"
+    // root current user -> every row reports is_current_user.
+    assert v3.proc_rows[0].is_current_user && v3.proc_rows[1].is_current_user
+    // MEM >= 1024^2 KiB renders with one decimal G (1024.0G for 1 TiB), and cpu/gpu/time
+    // columns expand past their nominal widths when values are wider.
+    assert v3.proc_rows[0].text == "    2 bob      1024.0G 123.4% 123.4% 1d01h01m01s 日本語日本語"
+    // Empty current_user also yields is_current_user for all rows.
+    let s3 = new(test_info("M", 8, 0, 8, 0, 0, 16, ""), 100)
+    hemotop.state.apply_processes(mut s3, move three_procs())
+    let v4 = hemotop.state.build_view(s3, 100, 24)
+    assert v4.proc_rows[0].is_current_user && v4.proc_rows[1].is_current_user && v4.proc_rows[2].is_current_user
+}
+
+test "process header columns, arrows and CMD width" {
+    let s = base_state()
+    let v = hemotop.state.build_view(s, 100, 24)
+    // term_w=100 -> panel inner width 57 -> CMD width = 57 - 48 = 9.
+    assert v.proc_header_cols.len() == 7
+    assert v.proc_header_cols[0].text == "  PID"
+    assert v.proc_header_cols[1].text == "USER    "
+    assert v.proc_header_cols[2].text == "   MEM"
+    assert v.proc_header_cols[3].text == "  CPU↓"
+    assert v.proc_header_cols[4].text == "   GPU"
+    assert v.proc_header_cols[5].text == "       TIME"
+    assert v.proc_header_cols[6].text == "CMD${std.text.repeat(" ", 6)}"
+    // Secondary fields disappear to make room for command names.
+    let v60 = hemotop.state.build_view(s, 60, 24)
+    assert v60.proc_header_cols[3].text == "CMD          "
+    let v95 = hemotop.state.build_view(s, 95, 24)
+    assert v95.proc_header_cols[5].text == "CMD               "
+    let v1 = hemotop.state.build_view(s, 1, 24)
+    assert v1.proc_header_cols.len() == 0
+    // Selected column moves Left/Right; arrow is included in the column width.
+    let st = base_state()
+    let ok = quit_requested(mut st, hemotop.model.TtyEvent.Right)
+    assert !ok && st.selected_col == 4
+    let vr = hemotop.state.build_view(st, 100, 24)
+    assert vr.proc_header_cols[3].text == "   CPU"
+    assert vr.proc_header_cols[4].text == "  GPU↓"
+    // Reverse sort flips the arrow to ↑.
+    set_sort(mut st, st.selected_col, true)
+    let vrr = hemotop.state.build_view(st, 100, 24)
+    assert vrr.proc_header_cols[4].text == "  GPU↑"
+    // Bounds: Left clamps at 0, Right clamps at 6.
+    let st2 = base_state()
+    let k: i32 = 0
+    while k < 10 {
+        quit_requested(mut st2, hemotop.model.TtyEvent.Left)
+        k += 1
+    }
+    assert st2.selected_col == 0
+    let v0 = hemotop.state.build_view(st2, 100, 24)
+    assert v0.proc_header_cols[0].text == " PID↑"
+    let k2: i32 = 0
+    while k2 < 20 {
+        quit_requested(mut st2, hemotop.model.TtyEvent.Right)
+        k2 += 1
+    }
+    assert st2.selected_col == 6
+    let v6 = hemotop.state.build_view(st2, 100, 24)
+    assert v6.proc_header_cols[6].text == "CMD↑${std.text.repeat(" ", 5)}"
+    assert v6.proc_header_cols[0].text == "  PID"
+}
+
+test "process panel inner width matches layout5_rects process list" {
+    let widths: [i32; 13] = [0, 1, 2, 3, 4, 5, 6, 10, 60, 80, 100, 120, 200]
+    let i: u64 = 0
+    while i < 13 {
+        let w = widths[i]
+        let inner = proc_panel_inner_w(w)
+        let rects = hemotop.layout.layout5_rects(w, 40)
+        let expected = if rects.process_list.w > 2 { rects.process_list.w - 2 } else { 0 }
+        assert inner == expected
+        i += 1
+    }
+    assert proc_panel_inner_w(120) == 69
+    assert proc_widths(120, 3)[6] == 21
+}
+
+test "process sorting for all seven columns and reverse" {
+    let s = base_state()
+    hemotop.state.apply_processes(mut s, move three_procs())
+    // col 0 PID ascending -> 100, 200, 300
+    set_sort(mut s, 0, false)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [100, 200, 300]
+    set_sort(mut s, s.selected_col, true)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [300, 200, 100]
+    // col 1 USER ascending (lowercased) -> alice(100), bob(300), charlie(200)
+    set_sort(mut s, 1, false)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [100, 300, 200]
+    set_sort(mut s, s.selected_col, true)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [200, 300, 100]
+    // col 2 MEM descending -> 1.0G(200), 50M(300), 10K(100)
+    set_sort(mut s, 2, false)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [200, 300, 100]
+    set_sort(mut s, s.selected_col, true)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [100, 300, 200]
+    // col 3 CPU descending -> 100, 200, 300
+    set_sort(mut s, 3, false)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [100, 200, 300]
+    set_sort(mut s, s.selected_col, true)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [300, 200, 100]
+    // col 4 GPU descending (ms/s) -> 100(300), 50(200), 0(100) -> pids 300, 200, 100
+    set_sort(mut s, 4, false)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [300, 200, 100]
+    set_sort(mut s, s.selected_col, true)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [100, 200, 300]
+    // col 5 TIME descending -> 300s(100), 100s(200), 10s(300)
+    set_sort(mut s, 5, false)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [100, 200, 300]
+    set_sort(mut s, s.selected_col, true)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [300, 200, 100]
+    // col 6 CMD ascending (lowercased) -> chrome(200), safari(100), zsh(300)
+    set_sort(mut s, 6, false)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [200, 100, 300]
+    set_sort(mut s, s.selected_col, true)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [300, 100, 200]
+}
+
+test "process sort ties break by PID ascending regardless of direction" {
+    let s = base_state()
+    let list: Vec<hemotop.model.ProcEntry> = []
+    list.push(mk_proc(500, "bob", 10, 10.0, 5.0, 10.0, "same"))
+    list.push(mk_proc(100, "bob", 10, 10.0, 5.0, 10.0, "same"))
+    list.push(mk_proc(300, "bob", 10, 10.0, 5.0, 10.0, "same"))
+    hemotop.state.apply_processes(mut s, move list)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [100, 300, 500]
+    set_sort(mut s, s.selected_col, true)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [100, 300, 500]
+    // A different column with equal keys also tie-breaks by PID ascending, even reversed.
+    set_sort(mut s, 1, false)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [100, 300, 500]
+    set_sort(mut s, s.selected_col, true)
+    assert pids_of(hemotop.state.build_view(s, 100, 24)) == [100, 300, 500]
+    // Distinct primary keys flip with reverse for ascending columns.
+    let s2 = base_state()
+    hemotop.state.apply_processes(mut s2, move three_procs())
+    set_sort(mut s2, 6, true)
+    assert pids_of(hemotop.state.build_view(s2, 100, 24)) == [300, 100, 200]
+}
+
+test "process selection navigation: Up/Down/j/k/g/G/Home/End" {
+    let s = base_state()
+    hemotop.state.apply_processes(mut s, move three_procs())
+    // Down sequence from header: 0 -> 1 -> 2 -> 3 -> stays 3.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Down)
+    assert s.selected_row == 1
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'j' })
+    assert s.selected_row == 2
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Down)
+    assert s.selected_row == 3
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Down)
+    assert s.selected_row == 3
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'j' })
+    assert s.selected_row == 3
+    // Up sequence: 3 -> 2 -> 1 -> 0 -> stays 0.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Up)
+    assert s.selected_row == 2
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'k' })
+    assert s.selected_row == 1
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Up)
+    assert s.selected_row == 0
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Up)
+    assert s.selected_row == 0
+    // G / End -> last row; Home / g -> first process row.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'G' })
+    assert s.selected_row == 3
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Home)
+    assert s.selected_row == 1
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.End)
+    assert s.selected_row == 3
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'g' })
+    assert s.selected_row == 1
+    // Empty process list: g/G/Home/End/Down all keep selection at 0.
+    let e = base_state()
+    assert !quit_requested(mut e, hemotop.model.TtyEvent.Char { ch: 'G' })
+    assert e.selected_row == 0
+    assert !quit_requested(mut e, hemotop.model.TtyEvent.End)
+    assert e.selected_row == 0
+    assert !quit_requested(mut e, hemotop.model.TtyEvent.Down)
+    assert e.selected_row == 0
+    assert !quit_requested(mut e, hemotop.model.TtyEvent.Char { ch: 'g' })
+    assert e.selected_row == 0
+    // Enter / Space toggle sort direction without changing selection.
+    let t = base_state()
+    hemotop.state.apply_processes(mut t, move three_procs())
+    t.selected_row = 2
+    assert !quit_requested(mut t, hemotop.model.TtyEvent.Enter)
+    assert t.sort_reverse && t.selected_row == 2
+    assert pids_of(hemotop.state.build_view(t, 100, 24)) == [300, 200, 100]
+    assert !quit_requested(mut t, hemotop.model.TtyEvent.Space)
+    assert !t.sort_reverse && t.selected_row == 2
+    assert pids_of(hemotop.state.build_view(t, 100, 24)) == [100, 200, 300]
+    assert !quit_requested(mut t, hemotop.model.TtyEvent.Char { ch: ' ' })
+    assert t.sort_reverse
+    // Left/Right keep selection and clamp at the ends.
+    assert !quit_requested(mut t, hemotop.model.TtyEvent.Left)
+    assert t.selected_col == 2 && t.selected_row == 2
+    assert !quit_requested(mut t, hemotop.model.TtyEvent.Right)
+    assert t.selected_col == 3 && t.selected_row == 2
+    // None / Resize / Backspace outside search are harmless no-ops.
+    assert !quit_requested(mut t, hemotop.model.TtyEvent.None)
+    assert !quit_requested(mut t, hemotop.model.TtyEvent.Resize)
+    assert !quit_requested(mut t, hemotop.model.TtyEvent.Backspace)
+    assert t.selected_col == 3 && t.selected_row == 2 && t.sort_reverse
+}
+
+test "quit keys: q outside search, Quit event always" {
+    let s = base_state()
+    hemotop.state.apply_processes(mut s, move three_procs())
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'Q' })
+    assert quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'q' })
+    assert quit_requested(mut s, hemotop.model.TtyEvent.Quit)
+    // Quit event also quits while searching; 'q' in search mode types the letter instead.
+    let s2 = base_state()
+    assert !quit_requested(mut s2, hemotop.model.TtyEvent.Char { ch: '/' })
+    assert s2.search_mode
+    assert !quit_requested(mut s2, hemotop.model.TtyEvent.Char { ch: 'q' })
+    assert s2.search_text == "q"
+    assert quit_requested(mut s2, hemotop.model.TtyEvent.Quit)
+}
+
+test "search flow: slash, typing, case-insensitive command filter, backspace, enter, escape" {
+    let s = base_state()
+    let list: Vec<hemotop.model.ProcEntry> = []
+    list.push(mk_proc(10, "alice", 10, 40.0, 0.0, 10.0, "Safari"))
+    list.push(mk_proc(20, "alice", 10, 30.0, 0.0, 20.0, "chrome"))
+    list.push(mk_proc(30, "alice", 10, 20.0, 0.0, 30.0, "zsh"))
+    list.push(mk_proc(40, "alice", 10, 10.0, 0.0, 40.0, "Google Chrome"))
+    hemotop.state.apply_processes(mut s, move list)
+    // Enter search mode: '/' clears the query, keeps selection, title becomes search form (bold).
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: '/' })
+    assert s.search_mode && s.search_text == ""
+    let v0 = hemotop.state.build_view(s, 100, 24)
+    assert v0.proc_title == " Search: _ (Esc to clear) "
+    assert v0.proc_title_bold
+    assert v0.proc_rows.len() == 4
+    // Typing "chr" filters case-insensitively on command and selects row 1.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'c' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'h' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'r' })
+    assert s.search_text == "chr" && s.search_mode
+    let v1 = hemotop.state.build_view(s, 100, 24)
+    assert v1.proc_title == " Search: chr_ (Esc to clear) "
+    assert v1.proc_title_bold
+    assert v1.proc_rows.len() == 2
+    assert highlighted_row(v1) == 1
+    // Default CPU desc among matches: chrome (30%) then Google Chrome (10%) -> pids 20, 40.
+    assert pids_of(v1) == [20, 40]
+    // Backspace removes the last character; one more backspace -> "c" still matches 2.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Backspace)
+    assert s.search_text == "ch"
+    assert hemotop.state.build_view(s, 100, 24).proc_rows.len() == 2
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Backspace)
+    assert s.search_text == "c"
+    // Two more backspaces -> empty query shows all rows again, title keeps " Search: _ ...".
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Backspace)
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Backspace)
+    assert s.search_text == ""
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert v2.proc_rows.len() == 4
+    assert v2.proc_title == " Search: _ (Esc to clear) "
+    assert highlighted_row(v2) == 1
+    // Typing uppercase still matches lowercase commands; title shows typed text verbatim.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'C' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'H' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'R' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'O' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'M' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'E' })
+    let v3 = hemotop.state.build_view(s, 100, 24)
+    assert v3.proc_title == " Search: CHROME_ (Esc to clear) "
+    assert v3.proc_rows.len() == 2
+    assert pids_of(v3) == [20, 40]
+    // Enter exits search input but shows the applied filter without the edit cursor.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Enter)
+    assert !s.search_mode
+    assert s.search_text == "CHROME"
+    let v4 = hemotop.state.build_view(s, 100, 24)
+    assert v4.proc_title == " Filter: CHROME (Esc to clear) "
+    assert v4.proc_title_bold
+    assert v4.proc_rows.len() == 2
+    // Outside search mode Enter toggles sort direction (and keeps the filter).
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Enter)
+    assert s.sort_reverse
+    let v5 = hemotop.state.build_view(s, 100, 24)
+    assert pids_of(v5) == [40, 20]
+    assert v5.proc_rows.len() == 2
+    // Escape outside search clears the active filter and restores the full list.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Escape)
+    assert s.search_text == ""
+    let v6 = hemotop.state.build_view(s, 100, 24)
+    assert v6.proc_rows.len() == 4
+    assert v6.proc_title == "Process List"
+    assert !v6.proc_title_bold
+    // Escape with no search text is a harmless no-op.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Escape)
+    assert s.search_text == ""
+}
+
+test "search: no matches, escape in search mode, space and ignored keys" {
+    let s = base_state()
+    hemotop.state.apply_processes(mut s, move three_procs())
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: '/' })
+    // Space event and literal space both append; letters q/f are typed while searching.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Space)
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'f' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'q' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: ' ' })
+    assert s.search_text == " fq "
+    assert !s.is_frozen
+    assert s.search_mode
+    // No matches -> empty rows, selection 0, still search title.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'z' })
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert v.proc_rows.len() == 0
+    assert highlighted_row(v) == 0
+    assert v.proc_title == " Search:  fq z_ (Esc to clear) "
+    // Movement has nowhere to go without matches; sort keys are ignored while searching.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Down)
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Up)
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Left)
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Right)
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Enter)
+    assert !s.search_mode
+    // Re-enter search: '/' clears the old query.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: '/' })
+    assert s.search_mode && s.search_text == ""
+    assert hemotop.state.build_view(s, 100, 24).proc_rows.len() == 3
+    // Non-printable Char and non-ASCII bytes are ignored in search input.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 's' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 10 })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 9 })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 127 })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 200 })
+    assert s.search_text == "s"
+    assert hemotop.state.build_view(s, 100, 24).proc_rows.len() == 2
+    // Escape clears query, exits search mode, leaves the full list with selection unchanged (1).
+    assert s.selected_row == 1
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Escape)
+    assert !s.search_mode && s.search_text == ""
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert v2.proc_rows.len() == 3
+    assert highlighted_row(v2) == 1
+    assert v2.proc_title == "Process List"
+    assert !v2.proc_title_bold
+    // Backspace on empty search text stays empty.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: '/' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Backspace)
+    assert s.search_text == ""
+    assert s.search_mode
+}
+
+test "freeze preserves process list while other metrics keep updating" {
+    let s = base_state()
+    hemotop.state.apply_processes(mut s, move three_procs())
+    let soc = zero_soc()
+    soc.cpu_temp_c = 50.0
+    soc.gpu_active_pct = 25.0
+    soc.system_w = 12.0
+    soc.thermal_level = 1
+    hemotop.state.apply_soc(mut s, soc, 10.0, zero_mem())
+    let nd = zero_nd()
+    nd.net_in_bps = 2048.0
+    hemotop.state.apply_net_disk(mut s, move nd)
+    let before = hemotop.state.build_view(s, 100, 24)
+    assert before.proc_rows.len() == 3
+    // Freeze with 'f': title becomes frozen (bold).
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'f' })
+    assert s.is_frozen
+    let vf = hemotop.state.build_view(s, 100, 24)
+    assert vf.proc_title == " Process List [FROZEN] (f to resume) "
+    assert vf.proc_title_bold
+    assert vf.proc_rows.len() == 3
+    // Incoming process sample is ignored while frozen (even an empty list).
+    let replacement: Vec<hemotop.model.ProcEntry> = []
+    replacement.push(mk_proc(9999, "mallory", 10, 99.0, 0.0, 5.0, "intruder"))
+    hemotop.state.apply_processes(mut s, move replacement)
+    let empty_list: Vec<hemotop.model.ProcEntry> = []
+    hemotop.state.apply_processes(mut s, move empty_list)
+    // CPU/GPU/power/network keep updating.
+    let soc2 = zero_soc()
+    soc2.cpu_temp_c = 60.0
+    soc2.gpu_active_pct = 75.0
+    soc2.system_w = 30.0
+    soc2.thermal_level = 2
+    soc2.e_freq_mhz = 2000
+    hemotop.state.apply_soc(mut s, soc2, 55.0, zero_mem())
+    let nd2 = zero_nd()
+    nd2.net_in_bps = 4096.0
+    hemotop.state.apply_net_disk(mut s, move nd2)
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert v2.proc_rows.len() == 3
+    assert pids_of(v2) == [100, 200, 300]
+    assert v2.proc_title == " Process List [FROZEN] (f to resume) "
+    assert v2.proc_title_bold
+    assert v2.cpu_pct == 55
+    assert v2.cpu_title.contains("(60°C)")
+    assert v2.cpu_title.contains("@ E2.0 GHz")
+    assert v2.gpu_pct == 75
+    assert v2.power_lines[3] == "Total: 30.00 W"
+    assert v2.spark_group_title == "30.00 W · Max 30.00 W"
+    assert v2.net_disk_lines[0] == "Net: ↑ 0.0B/s ↓ 4.0KB/s"
+    // Navigation and sorting still work on the frozen list.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'G' })
+    assert s.selected_row == 3 && s.is_frozen
+    // Unfreeze with 'f' again; list remains until the next sample replaces it.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'f' })
+    assert !s.is_frozen
+    let vu = hemotop.state.build_view(s, 100, 24)
+    assert vu.proc_title == "Process List"
+    assert !vu.proc_title_bold
+    assert vu.proc_rows.len() == 3
+    let replacement2: Vec<hemotop.model.ProcEntry> = []
+    replacement2.push(mk_proc(9999, "mallory", 10, 99.0, 0.0, 5.0, "intruder"))
+    hemotop.state.apply_processes(mut s, move replacement2)
+    let v3 = hemotop.state.build_view(s, 100, 24)
+    assert v3.proc_rows.len() == 1
+    assert pids_of(v3) == [9999]
+    // Selection was clamped from 3 to the new displayed count (1).
+    assert s.selected_row == 1
+    assert highlighted_row(v3) == 1
+}
+
+test "freeze title stays visible during search; filter works on frozen list" {
+    let s = base_state()
+    hemotop.state.apply_processes(mut s, move three_procs())
+    // Establish an active filter: type "chr" then Enter (keeps text, exits input).
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: '/' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'c' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'h' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'r' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Enter)
+    assert !s.search_mode && s.search_text == "chr"
+    // Freeze status remains visible next to the filter.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'f' })
+    assert s.is_frozen
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert v.proc_title == " [FROZEN] Filter: chr (Esc to clear) "
+    assert v.proc_title_bold
+    assert pids_of(v) == [200]
+    // Esc clears search text while staying frozen -> frozen title shows.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Escape)
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert v2.proc_title == " Process List [FROZEN] (f to resume) "
+    assert v2.proc_title_bold
+    assert v2.proc_rows.len() == 3
+    // Incoming sample still ignored while frozen even with no search text.
+    let replacement: Vec<hemotop.model.ProcEntry> = []
+    replacement.push(mk_proc(777, "eve", 10, 99.0, 0.0, 5.0, "eve"))
+    hemotop.state.apply_processes(mut s, move replacement)
+    assert hemotop.state.build_view(s, 100, 24).proc_rows.len() == 3
+    // New search on the frozen list filters the frozen data, not the dropped sample.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: '/' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'z' })
+    let v3 = hemotop.state.build_view(s, 100, 24)
+    assert v3.proc_title == " [FROZEN] Search: z_ (Esc to clear) "
+    assert pids_of(v3) == [300]
+    assert s.is_frozen
+}
+
+test "settings, layout, color, interval and kill keys are ignored" {
+    let s = base_state()
+    hemotop.state.apply_processes(mut s, move three_procs())
+    quit_requested(mut s, hemotop.model.TtyEvent.Down)
+    quit_requested(mut s, hemotop.model.TtyEvent.Down)
+    // Snapshot state before pressing every removed mactop key.
+    let col0 = s.selected_col
+    let row0 = s.selected_row
+    let rev0 = s.sort_reverse
+    let frozen0 = s.is_frozen
+    let search_mode0 = s.search_mode
+    let search_text0 = s.search_text.clone()
+    let ignored = "lLcCbBiFomaAdeh?rp+=-_09RxQvwyz12345678!"
+    let ik: u64 = 0
+    while ik < ignored.len() {
+        let c = ignored.byte(ik)
+        assert process_event(mut s, hemotop.model.TtyEvent.Char { ch: c }, 10) is .Ignored
+        ik += 1
+    }
+    assert s.selected_col == col0
+    assert s.selected_row == row0
+    assert s.sort_reverse == rev0
+    assert s.is_frozen == frozen0
+    assert s.search_mode == search_mode0
+    assert s.search_text == search_text0
+    assert s.procs.len() == 3
+    // Function-key / non-character events that do not exist as read-only actions are ignored:
+    // Backspace/Home/End/Enter/Space do only their documented read-only actions.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Backspace)
+    assert s.selected_row == row0 && s.selected_col == col0
+    // 'F' (mactop fan layout) and 'd' (process details) and 'e' do not freeze/open/kill.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'F' })
+    assert !s.is_frozen
+    // Uppercase 'Q' does not quit.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'Q' })
+}
+
+test "process list scroll offset top_row for Layout 5 geometry" {
+    // term_h = 24 -> H = 22 -> panel_h = int(22*0.75) = 16 -> 13 visible data rows.
+    let s = base_state()
+    hemotop.state.apply_processes(mut s, move many_procs(30))
+    s.selected_row = 0
+    assert hemotop.state.build_view(s, 100, 24).proc_top_row == 1
+    s.selected_row = 1
+    assert hemotop.state.build_view(s, 100, 24).proc_top_row == 1
+    // Rows 1..7 fit above the center (13 / 2 = 6). From row 8 the list scrolls instead.
+    s.selected_row = 7
+    assert hemotop.state.build_view(s, 100, 24).proc_top_row == 1
+    s.selected_row = 8
+    assert hemotop.state.build_view(s, 100, 24).proc_top_row == 2
+    s.selected_row = 20
+    assert hemotop.state.build_view(s, 100, 24).proc_top_row == 14
+    // The last page is full: selections 24..30 share it.
+    s.selected_row = 24
+    assert hemotop.state.build_view(s, 100, 24).proc_top_row == 18
+    s.selected_row = 30
+    // maxTop = (30 + 1) - 13 = 18.
+    assert hemotop.state.build_view(s, 100, 24).proc_top_row == 18
+    // End/Home navigation drives the scroll window.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.End)
+    assert s.selected_row == 30
+    assert hemotop.state.build_view(s, 100, 24).proc_top_row == 18
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Home)
+    assert s.selected_row == 1
+    assert hemotop.state.build_view(s, 100, 24).proc_top_row == 1
+    // term_h = 40 -> H = 38 -> panel_h = int(28.5) = 28 -> 25 visible rows.
+    s.selected_row = 13
+    assert hemotop.state.build_view(s, 100, 40).proc_top_row == 1
+    s.selected_row = 14
+    assert hemotop.state.build_view(s, 100, 40).proc_top_row == 2
+    s.selected_row = 30
+    // maxTop = 31 - 25 = 6.
+    assert hemotop.state.build_view(s, 100, 40).proc_top_row == 6
+    // term_h = 10 -> H = 8 -> panel_h = 6 -> 3 visible rows.
+    s.selected_row = 5
+    assert hemotop.state.build_view(s, 100, 10).proc_top_row == 4
+    s.selected_row = 10
+    assert hemotop.state.build_view(s, 100, 10).proc_top_row == 9
+    // Degenerate heights show no data rows -> top_row always 1.
+    s.selected_row = 10
+    assert hemotop.state.build_view(s, 100, 5).proc_top_row == 1
+    assert hemotop.state.build_view(s, 100, 2).proc_top_row == 1
+    assert hemotop.state.build_view(s, 100, 0).proc_top_row == 1
+    // Fewer processes than visible rows -> top_row stays 1 even for the last row.
+    let few = base_state()
+    hemotop.state.apply_processes(mut few, move many_procs(5))
+    few.selected_row = 5
+    assert hemotop.state.build_view(few, 100, 24).proc_top_row == 1
+    // No processes -> top_row 1.
+    let none = base_state()
+    assert hemotop.state.build_view(none, 100, 24).proc_top_row == 1
+    // Out-of-range selection (set directly) clamps to the last row and maxTop.
+    s.selected_row = 999
+    let v999 = hemotop.state.build_view(s, 100, 24)
+    assert v999.proc_top_row == 18
+    assert highlighted_row(v999) == 30
+    assert v999.proc_rows[12].is_selected
+}
+
+test "apply_processes clamps selection and search shrinks list" {
+    let s = base_state()
+    hemotop.state.apply_processes(mut s, move many_procs(10))
+    s.selected_row = 10
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'G' })
+    assert s.selected_row == 10
+    // New list with 3 procs clamps selection from 10 to 3.
+    hemotop.state.apply_processes(mut s, move three_procs())
+    assert s.selected_row == 3
+    // Filter that yields fewer rows resets selection to first match.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: '/' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'c' })
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Char { ch: 'h' })
+    assert s.selected_row == 1
+    assert hemotop.state.build_view(s, 100, 24).proc_rows.len() == 1
+    // Incoming sample while filter is active re-applies the filter and clamps selection.
+    let list: Vec<hemotop.model.ProcEntry> = []
+    list.push(mk_proc(5, "alice", 10, 1.0, 0.0, 1.0, "zsh"))
+    hemotop.state.apply_processes(mut s, move list)
+    assert s.selected_row == 0
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert v.proc_rows.len() == 0
+    assert v.proc_title == " Search: ch_ (Esc to clear) "
+    // Escape clears the filter and the single process is visible again.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Escape)
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert v2.proc_rows.len() == 1
+    assert pids_of(v2) == [5]
+    assert s.selected_row == 0
+}
+
+test "proc_rows holds only the visible window of the list" {
+    let s = base_state_w(100)
+    let mixed: Vec<hemotop.model.ProcEntry> = []
+    for k: i32 in 0..40 {
+        let user = if k % 2 == 0 { "alice" } else { "bob" }
+        mixed.push(mk_proc(1000 + k, user, 10, 100.0 - k.to_f64(), 0.0, 5.0, "p${k}"))
+    }
+    hemotop.state.apply_processes(mut s, move mixed)
+    // term_h = 24 -> 13 visible rows, term_h = 40 -> 25. Each case: selection, height, first row, row count.
+    let cases: [[i32; 4]; 5] = [[0, 24, 1, 13], [20, 24, 14, 13], [999, 24, 28, 13], [1, 40, 1, 25], [40, 40, 16, 25]]
+    for case in cases {
+        s.selected_row = case[0]
+        let v = hemotop.state.build_view(s, 100, case[1])
+        assert v.proc_count == 40
+        assert v.proc_top_row == case[2]
+        assert v.proc_rows.len() == case[3].to_u64()
+        assert highlighted_row(v) == std.num.min(case[0], 40)
+        for i in 0..v.proc_rows.len() {
+            let k = v.proc_top_row - 1 + i.to_i32()
+            assert row_pid(v, i) == 1000 + k
+            assert v.proc_rows[i].is_current_user == (k % 2 == 0)
+        }
+    }
+    // Terminals too small for data rows still know the size of the list.
+    for h: i32 in 0..6 {
+        let tiny = hemotop.state.build_view(s, 100, h)
+        assert tiny.proc_rows.len() == 0 && tiny.proc_count == 40 && tiny.proc_top_row == 1
+    }
+}
+
+test "sort parity across all seven columns and reverse" {
+    let s = base_state_w(100)
+    hemotop.state.apply_processes(mut s, move parity_procs())
+    let col: i32 = 0
+    while col < 7 {
+        let rev_i: i32 = 0
+        while rev_i < 2 {
+            let rev = rev_i == 1
+            set_sort(mut s, col, rev)
+            let got = pids_of(hemotop.state.build_view(s, 100, 40))
+            let expected = s.procs.clone()
+            expected.sort_by { a, b => ref_compare(a, b, col, rev) }
+            let exp = Vec.with_capacity<i32>(expected.len())
+            for p in expected {
+                exp.push(p.pid)
+            }
+            assert got == exp
+            assert got.len() == s.procs.len()
+            rev_i += 1
+        }
+        col += 1
+    }
+    // Filtered parity.
+    s.search_text = "a"
+    let matched: Vec<hemotop.model.ProcEntry> = []
+    for p in s.procs {
+        if hemotop.format.contains_ci(p.command, s.search_text) {
+            matched.push(p.clone())
+        }
+    }
+    assert matched.len() > 1
+    set_sort(mut s, 6, false)
+    let got6 = pids_of(hemotop.state.build_view(s, 100, 40))
+    matched.sort_by { a, b => ref_compare(a, b, 6, false) }
+    let exp6 = Vec.with_capacity<i32>(matched.len())
+    for p in matched {
+        exp6.push(p.pid)
+    }
+    assert got6 == exp6
+    set_sort(mut s, 3, false)
+    let got3 = pids_of(hemotop.state.build_view(s, 100, 40))
+    matched.sort_by { a, b => ref_compare(a, b, 3, false) }
+    let exp3 = Vec.with_capacity<i32>(matched.len())
+    for p in matched {
+        exp3.push(p.pid)
+    }
+    assert got3 == exp3
+}
+
+test "stored list is sorted by samples and sort changes, then only filtered" {
+    let s = base_state_w(100)
+    let sorted: Vec<hemotop.model.ProcEntry> = []
+    sorted.push(mk_proc(10, "alice", 1, 50.0, 0.0, 0.0, "a"))
+    sorted.push(mk_proc(20, "alice", 1, 20.0, 0.0, 0.0, "b"))
+    sorted.push(mk_proc(30, "alice", 1, 20.0, 0.0, 0.0, "c"))
+    sorted.push(mk_proc(40, "alice", 1, 0.0, 0.0, 0.0, "d"))
+    hemotop.state.apply_processes(mut s, move sorted)
+    assert pids_of(hemotop.state.build_view(s, 100, 40)) == [10, 20, 30, 40]
+    // Equal CPU keys with descending PIDs violate the PID-ascending tie-break.
+    let bad = base_state_w(100)
+    let tie_bad: Vec<hemotop.model.ProcEntry> = []
+    tie_bad.push(mk_proc(30, "alice", 1, 20.0, 0.0, 0.0, "a"))
+    tie_bad.push(mk_proc(20, "alice", 1, 20.0, 0.0, 0.0, "b"))
+    hemotop.state.apply_processes(mut bad, move tie_bad)
+    assert pids_of(hemotop.state.build_view(bad, 100, 40)) == [20, 30]
+    // Ascending CPU is not default-sorted.
+    let asc = base_state_w(100)
+    let asc_list: Vec<hemotop.model.ProcEntry> = []
+    asc_list.push(mk_proc(1, "alice", 1, 1.0, 0.0, 0.0, "a"))
+    asc_list.push(mk_proc(2, "alice", 1, 9.0, 0.0, 0.0, "b"))
+    hemotop.state.apply_processes(mut asc, move asc_list)
+    assert pids_of(hemotop.state.build_view(asc, 100, 40)) == [2, 1]
+    // NaN CPU is stored as 0.0: ties break by PID ascending in both directions.
+    let nan_s = base_state_w(100)
+    let nan_list: Vec<hemotop.model.ProcEntry> = []
+    nan_list.push(mk_proc(10, "alice", 1, std.f64.NAN, 0.0, 0.0, "a"))
+    nan_list.push(mk_proc(20, "alice", 1, 0.0, 0.0, 0.0, "b"))
+    hemotop.state.apply_processes(mut nan_s, move nan_list)
+    set_sort(mut nan_s, nan_s.selected_col, true)
+    assert pids_of(hemotop.state.build_view(nan_s, 100, 40)) == [10, 20]
+    // Reverse sorting with distinct keys flips CPU-desc into CPU-asc.
+    set_sort(mut asc, asc.selected_col, true)
+    assert pids_of(hemotop.state.build_view(asc, 100, 40)) == [1, 2]
+    // Without a filter, frames show the stored order.
+    let big = base_state_w(100)
+    hemotop.state.apply_processes(mut big, move many_procs(500))
+    let ind = display_procs(big)
+    assert ind.len() == 500
+    assert ind[0] == 0
+    assert ind[499] == 499
+    let q: u64 = 0
+    while q < ind.len() {
+        assert ind[q] == q
+        q += 1
+    }
+}
+
+test "view headers rebuild for every key and width without caching" {
+    let s = base_state_w(80)
+    let v80 = hemotop.state.build_view(s, 80, 24)
+    assert v80.main_title_left == " hemotop  •  Apple M6  •  12C (6E+4P+2S) • 12 GPU • 32 GB "
+    assert v80.model_lines.len() == 4
+    // Every selected_col x sort_reverse key resolves to the same headers as a fresh build.
+    let col: i32 = 0
+    while col < 7 {
+        let rev_i: i32 = 0
+        while rev_i < 2 {
+            let rev = rev_i == 1
+            set_sort(mut s, col, rev)
+            let fresh = build_header_cols_for(proc_widths(80, col), col, rev)
+            let vc = hemotop.state.build_view(s, 80, 24)
+            assert vc.proc_header_cols.len() == fresh.len()
+            let k: u64 = 0
+            while k < fresh.len() {
+                assert vc.proc_header_cols[k].text == fresh[k].text
+                k += 1
+            }
+            rev_i += 1
+        }
+        col += 1
+    }
+    // Width changes rebuild padded headers on the next view without cache invalidation.
+    set_sort(mut s, 3, false)
+    let v100 = hemotop.state.build_view(s, 100, 24)
+    let fresh100 = build_header_cols_for(proc_widths(100, 3), 3, false)
+    assert v100.proc_header_cols[3].text == "  CPU↓"
+    assert v100.proc_header_cols[6].text == "CMD${std.text.repeat(" ", 6)}"
+    let q: u64 = 0
+    while q < 7 {
+        assert v100.proc_header_cols[q].text == fresh100[q].text
+        q += 1
+    }
+    let v60 = hemotop.state.build_view(s, 60, 24)
+    assert v60.proc_header_cols[3].text == "CMD          "
+    let v120 = hemotop.state.build_view(s, 120, 24)
+    assert v120.proc_header_cols[6].text == "CMD${std.text.repeat(" ", 18)}"
+    // Key changes through key events update headers on the next view.
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Right)
+    let v80r = hemotop.state.build_view(s, 80, 24)
+    assert v80r.proc_header_cols[3].text == "   CPU"
+    assert v80r.proc_header_cols[4].text == "  GPU↓"
+    assert !quit_requested(mut s, hemotop.model.TtyEvent.Enter)
+    let v80rr = hemotop.state.build_view(s, 80, 24)
+    assert v80rr.proc_header_cols[4].text == "  GPU↑"
+}
+
+test "new caps sparkline width and avoids underflow on extreme widths" {
+    assert base_state_w(4096).power_history.len() == 4096
+    assert base_state_w(4097).power_history.len() == 4096
+    assert base_state_w(std.i32.MAX).power_history.len() == 4096
+    assert base_state_w(std.i32.MIN).power_history.len() == 500
+    assert base_state_w(-5).power_history.len() == 500
+    assert base_state_w(500).power_history.len() == 500
+    assert base_state_w(501).power_history.len() == 501
+}
+
+test "extreme terminal widths clamp process table geometry" {
+    let s = base_state_w(100)
+    hemotop.state.apply_processes(mut s, move three_procs())
+    // i32.MIN must not underflow term_w - 2; an empty panel has no headers.
+    let vmin = hemotop.state.build_view(s, std.i32.MIN, 24)
+    assert vmin.proc_header_cols.len() == 0
+    assert vmin.proc_rows.len() == 0 && vmin.proc_count == 3
+    let vzero = hemotop.state.build_view(s, 0, 24)
+    assert vzero.proc_header_cols.len() == 0
+    // i32.MAX is capped at MAX_PROC_WIDTH (inner 4096 -> CMD width 4048).
+    let vmax = hemotop.state.build_view(s, std.i32.MAX, 24)
+    assert vmax.proc_header_cols[6].text.len() == 4048
+    assert vmax.proc_header_cols[6].text.starts_with("CMD")
+    assert vmax.proc_rows.len() == 3
+    let vcap = hemotop.state.build_view(s, 5000, 24)
+    assert vcap.proc_header_cols[6].text.len() == 2949
+    assert vcap.proc_header_cols[0].text == "  PID"
+    // Degenerate extreme heights stay safe too.
+    assert hemotop.state.build_view(s, std.i32.MAX, std.i32.MIN).proc_top_row == 1
+    assert hemotop.state.build_view(s, std.i32.MAX, std.i32.MAX).proc_top_row == 1
+}
+
+test "non-finite and non-positive temperatures are marked unavailable" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.cpu_temp_c = std.f64.INFINITY
+    soc.gpu_temp_c = std.f64.INFINITY
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    assert s.soc.cpu_temp_c == 0.0
+    assert s.soc.gpu_temp_c == 0.0
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert v.cpu_title == "12 Cores (6E/4P/2S) 0.00% (—)"
+    assert v.gpu_title == "GPU Usage: 0% (—)"
+    let soc2 = zero_soc()
+    soc2.cpu_temp_c = std.f64.NAN
+    soc2.gpu_temp_c = std.f64.NEG_INFINITY
+    hemotop.state.apply_soc(mut s, soc2, 0.0, zero_mem())
+    assert s.soc.cpu_temp_c == 0.0
+    assert s.soc.gpu_temp_c == 0.0
+    let v2 = hemotop.state.build_view(s, 100, 24)
+    assert v2.cpu_title == "12 Cores (6E/4P/2S) 0.00% (—)"
+    assert v2.gpu_title == "GPU Usage: 0% (—)"
+    let soc3 = zero_soc()
+    soc3.cpu_temp_c = -12.0
+    soc3.gpu_temp_c = -0.5
+    hemotop.state.apply_soc(mut s, soc3, 0.0, zero_mem())
+    assert s.soc.cpu_temp_c == 0.0
+    assert s.soc.gpu_temp_c == 0.0
+    let v3 = hemotop.state.build_view(s, 100, 24)
+    assert !v3.cpu_title.contains("°C")
+    assert !v3.gpu_title.contains("°C")
+    // Positive finite temperatures still render as before.
+    let soc4 = zero_soc()
+    soc4.cpu_temp_c = 45.4
+    soc4.gpu_temp_c = 62.4
+    hemotop.state.apply_soc(mut s, soc4, 0.0, zero_mem())
+    let v4 = hemotop.state.build_view(s, 100, 24)
+    assert v4.cpu_title == "12 Cores (6E/4P/2S) 0.00% (45°C)"
+    assert v4.gpu_title == "GPU Usage: 0% (62°C)"
+}
+
+test "total core count is consistent across title, CPU gauge and model panel" {
+    // Inconsistent StaticInfo: total_cores wins everywhere so the three summaries agree.
+    let s = new(test_info("M", 12, 6, 4, 0, 0, 16, "alice"), 80)
+    let v = hemotop.state.build_view(s, 200, 24)
+    assert v.main_title_left == " hemotop  •  M  •  12C (6E+4P) • 16 GB "
+    assert v.cpu_title == "12 Cores (6E/4P) — (—)"
+    assert v.model_lines[1] == "12 Cores"
+    // total_cores <= 0 falls back to the E+P+S sum everywhere.
+    let s2 = new(test_info("M", 0, 6, 4, 2, 0, 16, "alice"), 80)
+    let v2 = hemotop.state.build_view(s2, 200, 24)
+    assert v2.main_title_left == " hemotop  •  M  •  12C (6E+4P+2S) • 16 GB "
+    assert v2.cpu_title == "12 Cores (6E/4P/2S) — (—)"
+    assert v2.model_lines[1] == "12 Cores"
+    // Near-i32.MAX cluster counts are summed in i64 and never trap.
+    let big = new(test_info("M", 0, 2147483647, 2147483647, 2147483647, 0, 16, "alice"), 80)
+    let vb = hemotop.state.build_view(big, 200, 24)
+    assert vb.main_title_left == " hemotop  •  M  •  6442450941C (2147483647E+2147483647P+2147483647S) • 16 GB "
+    assert vb.cpu_title == "6442450941 Cores (2147483647E/2147483647P/2147483647S) — (—)"
+    assert vb.model_lines[1] == "6442450941 Cores"
+}
+
+test "power sparkline tracks totals above 1000 W consistently" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.cpu_w = 400.0
+    soc.gpu_w = 400.0
+    soc.gpu_sram_w = 400.0
+    soc.ane_w = 400.0
+    soc.dram_w = 400.0
+    hemotop.state.apply_soc(mut s, soc, 0.0, zero_mem())
+    assert s.total_w == 2000.0
+    let v = hemotop.state.build_view(s, 200, 24)
+    assert v.power_lines[3] == "Total: 2000.00 W"
+    assert v.spark_group_title == "2000.00 W Total (Max: 2000.00 W)"
+    assert v.spark_inner_title == "Avg: 2000.00 W | Nominal"
+    assert v.spark_values[57] == 2000.0
+    assert v.spark_values[56] < 0.0
+    // 5000 W (five components at the 1000 W plausible cap) still drives the sparkline.
+    let maxed = base_state()
+    let soc2 = zero_soc()
+    soc2.cpu_w = 1000.0
+    soc2.gpu_w = 1000.0
+    soc2.gpu_sram_w = 1000.0
+    soc2.ane_w = 1000.0
+    soc2.dram_w = 1000.0
+    hemotop.state.apply_soc(mut maxed, soc2, 0.0, zero_mem())
+    assert maxed.total_w == 5000.0
+    let vm = hemotop.state.build_view(maxed, 200, 24)
+    assert vm.power_lines[3] == "Total: 5000.00 W"
+    assert vm.spark_group_title == "5000.00 W Total (Max: 5000.00 W)"
+    assert vm.spark_values[57] == 5000.0
+}
+
+test "process float fields are sanitized against NaN and infinities" {
+    let s = base_state()
+    let list: Vec<hemotop.model.ProcEntry> = []
+    list.push(mk_proc(1, "alice", 10, std.f64.INFINITY, std.f64.NAN, std.f64.INFINITY, "hostile"))
+    list.push(mk_proc(2, "alice", 10, 5.0, 10.0, 2.0, "ok"))
+    hemotop.state.apply_processes(mut s, move list)
+    assert s.procs[1].cpu_pct == 0.0
+    assert s.procs[1].gpu_ms_per_s == 0.0
+    assert s.procs[1].cpu_time_sec == 0.0
+    let v = hemotop.state.build_view(s, 100, 24)
+    assert pids_of(v) == [2, 1]
+    assert v.proc_rows[0].text == "    2 alice       10K   5.0%   1.0%       0m02s ok"
+    assert v.proc_rows[1].text == "    1 alice       10K   0.0%   0.0%       0m00s hostile"
+    assert !v.proc_rows[1].text.contains("NaN")
+    assert !v.proc_rows[1].text.contains("inf")
+}
+
+
+test "compact process table keeps commands and every active sort column visible" {
+    let s = base_state()
+    apply_processes(mut s, move three_procs())
+    let v = build_view(s, 80, 24)
+    assert v.proc_rows[0].text == "  100 alice       10K  50.0%   0.0% Safari"
+    for width in [48i32, 60, 64, 80, 90, 100, 120] {
+        let col: i32 = 0
+        while col < 7 {
+            set_sort(mut s, col, false)
+            let view = build_view(s, width, 24)
+            let cells = 0
+            let found = false
+            for header in view.proc_header_cols {
+                cells += hemotop.canvas.draw_cols(header.text).to_i32() + 1
+                if header.text.contains(column_label(col)) && (header.text.contains("↑") || header.text.contains("↓")) {
+                    found = true
+                }
+            }
+            assert found
+            assert cells - 1 == proc_panel_inner_w(width)
+            for row in view.proc_rows {
+                assert hemotop.canvas.draw_cols(row.text).to_i32() <= proc_panel_inner_w(width)
+            }
+            col += 1
+        }
+    }
+}
+
+test "selection stays on its row when processes reorder, exit or appear" {
+    let s = base_state()
+    apply_processes(mut s, move many_procs(40))
+    s.selected_row = 5
+    let before = build_view(s, 120, 40)
+    assert highlighted_row(before) == 5 && row_pid(before, 4) == 1004
+    // The selected process drops to the bottom. The highlight does not follow it.
+    let idle = many_procs(40)
+    idle[4].cpu_pct = 0.0
+    apply_processes(mut s, move idle)
+    let reordered = build_view(s, 120, 40)
+    assert highlighted_row(reordered) == 5 && reordered.proc_top_row == 1
+    assert row_pid(reordered, 4) == 1005
+    assert s.procs[display_procs(s)[39]].pid == 1004
+    // The next key moves from the highlighted row.
+    assert process_event(mut s, hemotop.model.TtyEvent.Down, 10) is .Changed
+    assert s.selected_row == 6
+    apply_processes(mut s, move many_procs(60))
+    assert highlighted_row(build_view(s, 120, 40)) == 6
+    apply_processes(mut s, move three_procs())
+    assert highlighted_row(build_view(s, 120, 40)) == 3
+}
+
+test "movement keys browse matches while the search is still being typed" {
+    let s = base_state()
+    apply_processes(mut s, move many_procs(40))
+    assert process_event(mut s, hemotop.model.TtyEvent.Char { ch: '/' }, 5) is .Changed
+    assert process_event(mut s, hemotop.model.TtyEvent.Char { ch: '1' }, 5) is .Changed
+    // proc1, proc10..proc19, proc21, proc31.
+    assert count_displayed(s) == 13 && s.selected_row == 1
+    assert process_event(mut s, hemotop.model.TtyEvent.Down, 5) is .Changed
+    assert s.selected_row == 2
+    assert process_event(mut s, hemotop.model.TtyEvent.PageDown, 5) is .Changed
+    assert s.selected_row == 7
+    assert process_event(mut s, hemotop.model.TtyEvent.End, 5) is .Changed
+    assert s.selected_row == 13 && s.search_mode
+    // j and g stay search text, and a changed query selects its first match again.
+    assert process_event(mut s, hemotop.model.TtyEvent.Char { ch: '9' }, 5) is .Changed
+    assert s.search_text == "19" && s.selected_row == 1
+    assert process_event(mut s, hemotop.model.TtyEvent.Left, 5) is .Ignored
+}
+
+test "ten days of CPU time drops the seconds and keeps the command aligned" {
+    let widths = proc_widths(120, 3)
+    let short = proc_row_text(mk_proc(1, "a", 1, 1.0, 0.0, 863999.0, "CMD"), widths)
+    let long = proc_row_text(mk_proc(1, "a", 1, 1.0, 0.0, 864000.0, "CMD"), widths)
+    assert short.contains(" 9d23h59m59s CMD") && long.contains("   10d00h00m CMD")
+    assert hemotop.canvas.draw_cols(short) == hemotop.canvas.draw_cols(long)
+}
+
+test "page keys move by the visible rows and stop at the first and last process" {
+    let s = base_state()
+    apply_processes(mut s, move many_procs(40))
+    let page = proc_page_rows(100, 24)
+    assert page == 13
+    assert process_event(mut s, hemotop.model.TtyEvent.PageDown, page) is .Changed
+    assert s.selected_row == 13
+    assert process_event(mut s, hemotop.model.TtyEvent.PageDown, page) is .Changed
+    let v = build_view(s, 100, 24)
+    assert highlighted_row(v) == 26 && v.proc_top_row == 20
+    assert process_event(mut s, hemotop.model.TtyEvent.PageDown, 100) is .Changed
+    assert s.selected_row == 40
+    assert process_event(mut s, hemotop.model.TtyEvent.PageUp, page) is .Changed
+    assert s.selected_row == 27
+    assert process_event(mut s, hemotop.model.TtyEvent.PageUp, 100) is .Changed
+    assert s.selected_row == 1
+    // A terminal too small for process rows still moves one row at a time.
+    assert process_event(mut s, hemotop.model.TtyEvent.PageDown, 0) is .Changed
+    assert s.selected_row == 2
+    let none: Vec<hemotop.model.ProcEntry> = []
+    apply_processes(mut s, move none)
+    assert process_event(mut s, hemotop.model.TtyEvent.PageDown, page) is .Changed
+    assert s.selected_row == 0
+}
+
+test "escape clears the filter first, then releases the selection" {
+    let s = base_state()
+    apply_processes(mut s, move three_procs())
+    assert process_event(mut s, hemotop.model.TtyEvent.Char { ch: '/' }, 10) is .Changed
+    assert process_event(mut s, hemotop.model.TtyEvent.Char { ch: 's' }, 10) is .Changed
+    assert process_event(mut s, hemotop.model.TtyEvent.Enter, 10) is .Changed
+    assert process_event(mut s, hemotop.model.TtyEvent.End, 10) is .Changed
+    let row = s.selected_row
+    assert process_event(mut s, hemotop.model.TtyEvent.Escape, 10) is .Changed
+    assert s.search_text == "" && s.selected_row == row
+    assert process_event(mut s, hemotop.model.TtyEvent.Escape, 10) is .Changed
+    let v = build_view(s, 100, 24)
+    assert highlighted_row(v) == 0 && v.proc_top_row == 1
+    assert process_event(mut s, hemotop.model.TtyEvent.Escape, 10) is .Ignored
+}
+
+test "unavailable process readings and empty snapshots have explicit indicators" {
+    let s = base_state()
+    let procs = three_procs()
+    procs[1].usage_available = false
+    apply_processes(mut s, move procs)
+    let v = build_view(s, 100, 24)
+    assert v.proc_rows[0].text == "  100 alice         —      —   0.0%           — Safari"
+    let none: Vec<hemotop.model.ProcEntry> = []
+    apply_processes(mut s, move none)
+    assert process_event(mut s, hemotop.model.TtyEvent.Char { ch: 'f' }, 10) is .Changed
+    assert process_event(mut s, hemotop.model.TtyEvent.Char { ch: '/' }, 10) is .Changed
+    let title = build_view(s, 100, 24).proc_title
+    assert title.contains("Unavailable") && title.contains("[FROZEN]") && title.contains("Search:")
+}
+
+test "process CPU needs a baseline and multicore rates keep the command aligned" {
+    let procs = three_procs()
+    let widths = proc_widths(80, 3)
+    procs[1].cpu_rate_available = false
+    let first = proc_row_text(procs[1], widths)
+    assert first.contains("10K") && first.contains("—") && first.contains("Safari")
+    procs[1].cpu_rate_available = true
+    procs[1].cpu_pct = 1200.0
+    let busy = proc_row_text(procs[1], widths)
+    assert busy.contains("1200%")
+    assert hemotop.canvas.draw_cols(first) == hemotop.canvas.draw_cols(busy)
+}
+
+test "compact gauges preserve temperatures and complete memory units" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.e_freq_mhz = 1200
+    soc.p_freq_mhz = 3200
+    soc.gpu_freq_mhz = 1000
+    soc.cpu_temp_c = 48.0
+    soc.gpu_temp_c = 49.0
+    let mem = zero_mem()
+    mem.total_bytes = 32 * 1073741824
+    mem.used_bytes = 12 * 1073741824
+    apply_soc(mut s, soc, 20.0, mem)
+    let v = build_view(s, 80, 24)
+    assert fits(v.cpu_title, 28) && v.cpu_title.contains("48°C")
+    assert fits(v.gpu_title, 28) && v.gpu_title.contains("49°C")
+    assert v.mem_title == "Mem: 12.00 GB / 32.00 GB"
+}
+
+test "long ASCII searches expose their tail, cursor and matching status on resize" {
+    let s = base_state()
+    s.search_mode = true
+    s.is_frozen = true
+    s.search_text = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let unavailable = build_view(s, 64, 24)
+    assert unavailable.proc_empty_message == "Process data unavailable"
+    assert unavailable.main_bottom_center == " ↑/↓: Scroll | Enter: Apply | Backspace: Delete | Esc: Clear "
+    assert unavailable.proc_title.contains("[FROZEN]") && unavailable.proc_title.contains("89_")
+    s.procs = three_procs()
+    for width: i32 in 9..140 {
+        let v = build_view(s, width, 24)
+        let cols = hemotop.layout.layout5_rects(width, 24).process_list.w - 3
+        assert hemotop.canvas.draw_cols(v.proc_title) <= cols.to_i64()
+        assert v.proc_title.contains("_")
+        if cols >= 3 {
+            assert v.proc_title.contains("89_")
+        }
+        assert v.proc_empty_message == "No matching processes"
+        assert v.main_bottom_center.is_empty() == (width < 64)
+    }
+    assert process_event(mut s, hemotop.model.TtyEvent.Enter, 10) is .Changed
+    let filtered = build_view(s, 64, 24)
+    assert filtered.proc_title.contains("…") && filtered.proc_title.contains("789")
+    assert filtered.main_bottom_center.contains("Esc: Clear")
+    assert filtered.main_bottom_center.contains("f: Resume")
+    assert process_event(mut s, hemotop.model.TtyEvent.Escape, 10) is .Changed
+    assert build_view(s, 64, 24).proc_empty_message == ""
+}
+
+test "power pairs leave room for total at 80x24" {
+    let s = base_state()
+    let soc = zero_soc()
+    soc.cpu_w = 12.0
+    soc.gpu_w = 10.0
+    soc.ane_w = 1.0
+    soc.dram_w = 2.0
+    apply_soc(mut s, soc, 0.0, zero_mem())
+    let v = build_view(s, 80, 24)
+    assert v.power_lines[0] == "CPU 12.0W GPU 10.0W"
+    assert v.power_lines[1] == "ANE 1.0W DRAM 2.0W"
+    assert v.power_lines[3] == "Total: 25.00 W"
+    let narrow = build_view(s, 60, 20)
+    assert narrow.power_lines[0] == "C12.0W G10.0W"
+    assert narrow.power_lines[1] == "A1.0W D2.0W"
+}
+
+test "CPU and transfer rates distinguish missing baselines from measured idle" {
+    let s = base_state()
+    let nd = zero_nd()
+    nd.net_in_bps = -1.0
+    nd.net_out_bps = -1.0
+    apply_net_disk(mut s, move nd)
+    apply_soc(mut s, zero_soc(), -1.0, zero_mem())
+    let missing = build_view(s, 80, 30)
+    assert missing.cpu_label == "—"
+    assert missing.net_disk_lines[0] == "Net: ↑ — ↓ —"
+    assert missing.net_disk_lines[1] == "I/O: R 0.0B/s W 0.0B/s"
+    apply_soc(mut s, zero_soc(), 0.0, zero_mem())
+    let idle = build_view(s, 80, 30)
+    assert idle.cpu_label == ""
+    assert idle.cpu_title.contains("0.00%")
+}
+
+test "volume labels truncate by display column without breaking UTF-8" {
+    let s = base_state()
+    let nd = zero_nd()
+    nd.volumes.push(hemotop.model.VolumeInfo {
+        name: "Ångström-Été2026"
+        total_bytes: 2000
+        used_bytes: 1000
+        avail_bytes: 1000
+    })
+    apply_net_disk(mut s, move nd)
+    let v = build_view(s, 120, 24)
+    assert v.net_disk_lines[2] == "Ångström-Ét…: 1.0KB/2.0KB (1.0KB free)"
+    // Net & Disk is 21 columns wide inside at 60.
+    let narrow = build_view(s, 60, 24)
+    assert narrow.net_disk_lines[2] == "Ångström…: 1.0KB free"
+}
+
+test "volume lines shorten instead of wrapping" {
+    let s = base_state()
+    let nd = zero_nd()
+    nd.volumes.push(hemotop.model.VolumeInfo {
+        name: "Mac HD"
+        total_bytes: 494_300_000_000
+        used_bytes: 115_300_000_000
+        avail_bytes: 379_100_000_000
+    })
+    apply_net_disk(mut s, move nd)
+    assert build_view(s, 120, 40).net_disk_lines[2] == "Mac HD: 115.3GB/494.3GB (379.1GB free)"
+    assert build_view(s, 100, 30).net_disk_lines[2] == "Mac HD: 115.3GB/494.3GB"
+    assert build_view(s, 60, 20).net_disk_lines[2] == "Mac HD: 379.1GB free"
+    for w: i32 in 50..200 {
+        let inner = hemotop.layout.layout5_rects(w, 30).network_info.w - 2
+        assert hemotop.canvas.draw_cols(build_view(s, w, 30).net_disk_lines[2]) <= inner.to_i64()
+    }
+}
+
+test "narrow network panel preserves both directions and disk rates" {
+    let s = base_state()
+    let nd = zero_nd()
+    nd.net_out_bps = 131072.0
+    nd.net_in_bps = 262144.0
+    nd.disk_read_kbs = 128.0
+    nd.disk_write_kbs = 256.0
+    apply_net_disk(mut s, move nd)
+    let v = build_view(s, 64, 24)
+    assert v.net_disk_lines[0] == "↑128.0KB/s ↓256.0KB/s"
+    assert v.net_disk_lines[1] == "R128.0KB/s W256.0KB/s"
+}

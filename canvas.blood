@@ -1,0 +1,423 @@
+/// Pure-Blood cell canvas and ANSI serializer for the hemotop TUI.
+///
+/// Glyph contract: one `Cell` always occupies exactly one terminal column. Control scalars
+/// (C0, DEL, C1) are stored as spaces, zero-width marks are skipped by text drawing, and
+/// any scalar outside the explicit narrow-glyph allowlist (printable ASCII, Latin-1,
+/// and the UI glyphs used by hemotop) is stored as `?`. The diff serializer's cursor
+/// tracking relies on this one-cell-equals-one-column invariant.
+namespace hemotop.canvas
+
+/// Terminal attributes for dim text and reverse-video highlights.
+@derive(Copy, Eq)
+pub enum Color {
+    Default
+    Dim
+    Reverse
+}
+
+/// One character cell: a single-column Unicode scalar value (code point) plus foreground,
+/// background and bold. `Copy` and exactly 8 bytes: `glyph: u32` + three 1-byte style
+/// fields + padding. Glyphs are normalized at every write boundary, so a cell can never
+/// hold a control character, a zero-width scalar or a non-allowlisted glyph.
+@derive(Copy, Eq)
+pub struct Cell {
+    pub glyph: u32
+    pub fg: Color
+    pub bg: Color
+    pub bold: bool
+}
+
+/// A fixed `width x height` grid of cells. Out-of-bounds writes are silently ignored.
+/// Treat `width`/`height` as read-only geometry: they must stay in sync with the internal
+/// cell buffer (only `Canvas.new` and `Canvas.clear`/writes manage the grid).
+pub struct Canvas {
+    pub width: i32
+    pub height: i32
+    cells: Vec<Cell>
+}
+
+/// String view of a cell's glyph (test/debug helper; hot paths use `cell.glyph` directly).
+pub fn Cell.glyph_str(cell: Cell) -> str {
+    std.text.from_scalar(cell.glyph)
+}
+
+/// The empty cell: a space in the terminal default style.
+@inline
+priv fn blank_cell() -> Cell {
+    Cell { glyph: 32u32, fg: .Default, bg: .Default, bold: false }
+}
+
+/// Whether `cp` is a C0 control, DEL or C1 control scalar that must never reach the terminal.
+@inline
+priv fn is_control_glyph(cp: u32) -> bool {
+    cp < 0x20u32 || cp == 0x7fu32 || (cp >= 0x80u32 && cp <= 0x9fu32)
+}
+
+/// Replaces C0 (`< 0x20`), DEL (`0x7f`) and C1 (`0x80..=0x9f`) control scalars with space
+/// (`0x20`). Applied at every canvas write boundary and again inside `push_utf8` as defense
+/// in depth so process/volume names can never inject terminal escape sequences.
+@inline
+priv fn sanitize_glyph(cp: u32) -> u32 {
+    if is_control_glyph(cp) { 0x20u32 } else { cp }
+}
+
+/// Format controls, bidi overrides/isolates, soft hyphen, variation selectors and the
+/// common combining-mark blocks: scalars terminals render with zero width. Unknown marks
+/// are not skipped; they fall through to `?` like every other non-allowlisted scalar.
+@inline
+pub fn is_zero_width_scalar(cp: u32) -> bool {
+    if cp == 0xadu32 || cp == 0x061cu32 || cp == 0xfeffu32 {
+        return true
+    }
+    let combining = (cp >= 0x0300u32 && cp <= 0x036fu32)
+        || (cp >= 0x064bu32 && cp <= 0x065fu32)
+        || (cp >= 0x1ab0u32 && cp <= 0x1affu32)
+        || (cp >= 0x1dc0u32 && cp <= 0x1dffu32)
+        || (cp >= 0x20d0u32 && cp <= 0x20ffu32)
+        || (cp >= 0xfe00u32 && cp <= 0xfe0fu32)
+        || (cp >= 0xfe20u32 && cp <= 0xfe2fu32)
+        || (cp >= 0xe0100u32 && cp <= 0xe01efu32)
+    let controls = (cp >= 0x200bu32 && cp <= 0x200fu32)
+        || (cp >= 0x2028u32 && cp <= 0x202eu32)
+        || (cp >= 0x2060u32 && cp <= 0x2069u32)
+    combining || controls
+}
+
+/// Explicit allowlist of guaranteed single-column glyphs: printable ASCII, printable
+/// Latin-1 (excluding soft hyphen), and the narrow symbols/box-drawing blocks hemotop
+/// itself draws. Everything else (CJK, emoji, combining marks, invalid scalars) becomes `?`.
+@inline
+priv fn is_allowed_glyph(cp: u32) -> bool {
+    let ascii = cp >= 0x20u32 && cp <= 0x7eu32
+    let latin1 = cp >= 0xa1u32 && cp <= 0xffu32 && cp != 0xadu32
+    let ui = cp == 0x2014u32 || cp == 0x2022u32 || cp == 0x2026u32
+        || (cp >= 0x2190u32 && cp <= 0x2193u32)
+        || (cp >= 0x2500u32 && cp <= 0x259fu32)
+        || cp == 0x25b2u32 || cp == 0x25bcu32
+    ascii || latin1 || ui
+}
+
+/// Text writers already skipped zero-width scalars. Keep that check out of the
+/// remaining normalization so each input is classified only once.
+@inline
+priv fn visible_glyph(cp: u32) -> u32 {
+    let safe = sanitize_glyph(cp)
+    if safe == 0x20u32 { return safe }
+    if is_allowed_glyph(safe) { safe } else { 0x3fu32 }
+}
+
+/// Direct writes and serialization cannot skip a column.
+@inline
+priv fn cell_glyph(cp: u32) -> u32 {
+    if is_zero_width_scalar(cp) { 0x20u32 } else { visible_glyph(cp) }
+}
+
+/// Terminal columns occupied by `text` when drawn with `put_str`: one column per
+/// non-zero-width scalar (controls become spaces, non-allowlisted scalars become `?`).
+pub fn draw_cols(text: str) -> i64 {
+    let cols: i64 = 0
+    for ch: u32 in text.chars() {
+        if !is_zero_width_scalar(ch) {
+            cols += 1
+        }
+    }
+    cols
+}
+
+/// Linear cell index of in-bounds `(x, y)`.
+@inline
+priv fn cell_index(c: Canvas, x: i32, y: i32) -> u64 {
+    y.to_u64() * c.width.to_u64() + x.to_u64()
+}
+
+/// Allocates a `width x height` grid of blank cells; negative dimensions clamp to zero.
+pub fn Canvas.new(width: i32, height: i32) -> Canvas {
+    let w = std.num.max(width, 0)
+    let h = std.num.max(height, 0)
+    let n = w.to_u64() * h.to_u64()
+    let cells = Vec.filled<Cell>(n, blank_cell())
+    Canvas { width: w, height: h, cells }
+}
+
+/// Resets an existing canvas buffer in place to blank cells without reallocating `Vec<Cell>`.
+pub fn Canvas.clear(mut c: Canvas) {
+    let blank = blank_cell()
+    for i in 0..c.cells.len() {
+        c.cells.items.set(i, blank)
+    }
+}
+
+/// Whether `(x, y)` addresses a cell of `c`.
+@inline
+pub fn Canvas.in_bounds(c: Canvas, x: i32, y: i32) -> bool {
+    x >= 0 && y >= 0 && x < c.width && y < c.height
+}
+
+/// Copy of the cell at `(x, y)`, or a blank default cell when out of bounds.
+@inline
+pub fn Canvas.cell_at(c: Canvas, x: i32, y: i32) -> Cell {
+    if !c.in_bounds(x, y) {
+        return blank_cell()
+    }
+    c.cells[cell_index(c, x, y)]
+}
+
+/// Writes one cell from a Unicode scalar code point, normalized via `cell_glyph` so the
+/// stored glyph is always one safe terminal column. Out-of-bounds coordinates are a no-op.
+@inline
+pub fn Canvas.set_cell_cp(mut c: Canvas, x: i32, y: i32, cp: u32, fg: Color, bg: Color, bold: bool) {
+    if !c.in_bounds(x, y) {
+        return
+    }
+    c.cells.items.set(cell_index(c, x, y), Cell { glyph: cell_glyph(cp), fg, bg, bold })
+}
+
+/// Writes one cell from a glyph string (first UTF-8 scalar, normalized like `set_cell_cp`).
+/// Out-of-bounds is a no-op.
+@inline
+pub fn Canvas.set_cell(mut c: Canvas, x: i32, y: i32, glyph: str, fg: Color, bg: Color, bold: bool) {
+    let cp: u32 = 32u32
+    for ch: u32 in glyph.chars() {
+        cp = ch
+        break
+    }
+    c.set_cell_cp(x, y, cp, fg, bg, bold)
+}
+
+/// Writes `text` starting at `(x, y)`, advancing one column per drawn glyph: zero-width
+/// combining marks are skipped, every other scalar occupies exactly one column (controls
+/// become spaces, non-allowlisted scalars become `?`). Characters left of column 0 or right
+/// of the canvas are clipped; off-row calls are a no-op. Writes `u32` scalars directly into
+/// the cell grid with zero `str` allocations.
+pub fn Canvas.put_str(mut c: Canvas, x: i32, y: i32, text: str, fg: Color, bg: Color, bold: bool) {
+    if y < 0 || y >= c.height || x >= c.width {
+        return
+    }
+    let cx: i64 = x.to_i64()
+    let right: i64 = c.width.to_i64()
+    let row_base = y.to_u64() * c.width.to_u64()
+    for ch: u32 in text.chars() {
+        if !is_zero_width_scalar(ch) {
+            if cx >= 0 && cx < right {
+                c.cells.items.set(row_base + cx.to_u64(), Cell { glyph: visible_glyph(ch), fg, bg, bold })
+            }
+            cx += 1
+        }
+    }
+}
+
+/// Writes `text` at `(x, y)` clipped to the column span `[clip_left, clip_right)`.
+/// One column per drawn glyph, with the same zero-width skip and control/allowlist
+/// normalization as `put_str`; glyphs outside the span (or the canvas) are dropped.
+/// Zero allocations.
+pub fn Canvas.put_str_clipped(mut c: Canvas, x: i32, y: i32, text: str, clip_left: i32, clip_right: i32, fg: Color, bg: Color, bold: bool) {
+    if y < 0 || y >= c.height || clip_right <= clip_left || x >= clip_right || x >= c.width {
+        return
+    }
+    let cx: i64 = x.to_i64()
+    let lo: i64 = std.num.max(clip_left.to_i64(), 0)
+    let hi: i64 = std.num.min(clip_right.to_i64(), c.width.to_i64())
+    if lo >= hi || cx >= hi {
+        return
+    }
+    let row_base = y.to_u64() * c.width.to_u64()
+    for ch: u32 in text.chars() {
+        if !is_zero_width_scalar(ch) {
+            if cx >= lo && cx < hi {
+                c.cells.items.set(row_base + cx.to_u64(), Cell { glyph: visible_glyph(ch), fg, bg, bold })
+            }
+            cx += 1
+        }
+    }
+}
+
+/// Fills `width` cells of a row with blanks in the given style, clipped to the canvas.
+pub fn Canvas.fill_row(mut c: Canvas, x: i32, y: i32, width: i32, fg: Color, bg: Color, bold: bool) {
+    if width <= 0 || y < 0 || y >= c.height {
+        return
+    }
+    let x0: i64 = x.to_i64()
+    let lo: i64 = std.num.max(x0, 0)
+    let hi: i64 = std.num.min(x0 + width.to_i64(), c.width.to_i64())
+    let cell = Cell { glyph: 32u32, fg, bg, bold }
+    let row_base = y.to_u64() * c.width.to_u64()
+    for i in lo..hi {
+        c.cells.items.set(row_base + i.to_u64(), cell)
+    }
+}
+
+/// SGR attributes are independent. Dim and reverse video have the same effect
+/// whichever cell slot supplies them, and each attribute is emitted at most once.
+const BOLD: u8 = 1
+const DIM: u8 = 2
+const REVERSE: u8 = 4
+
+@inline
+priv fn pen_of(cell: Cell) -> u8 {
+    let flags: u8 = if cell.bold { BOLD } else { 0u8 }
+    if cell.fg == .Dim || cell.bg == .Dim {
+        flags = flags | DIM
+    }
+    if cell.fg == .Reverse || cell.bg == .Reverse {
+        flags = flags | REVERSE
+    }
+    flags
+}
+
+/// SGR code for color `c`; `.Default` emits NOTHING for both foreground and background so
+/// the terminal's own background stays visible and no background fill is ever emitted.
+@inline
+priv fn color_sgr(c: Color) -> str {
+    match c {
+        .Default => ""
+        .Dim => "\x1b[2m"
+        .Reverse => "\x1b[7m"
+    }
+}
+
+/// Reset only when removing an active attribute, then add any missing flags.
+@inline
+priv fn apply_pen(mut out: std.bytes.Bytes, pen: u8, want: u8) -> u8 {
+    if pen == want {
+        return pen
+    }
+    let active = pen
+    if (pen & want) != pen {
+        out.push_str(SGR_RESET)
+        active = 0
+    }
+    if (want & BOLD) != (active & BOLD) {
+        out.push_str("\x1b[1m")
+    }
+    if (want & DIM) != (active & DIM) {
+        out.push_str(color_sgr(.Dim))
+    }
+    if (want & REVERSE) != (active & REVERSE) {
+        out.push_str(color_sgr(.Reverse))
+    }
+    want
+}
+
+/// Writes one normalized glyph as UTF-8 (1-3 bytes) directly into `out`, zero allocations.
+/// Defense in depth: the scalar is normalized with `cell_glyph` first, so controls become
+/// spaces, zero-width/invalid/non-allowlisted scalars become one-column placeholders, and
+/// only allowlisted BMP scalars are ever emitted.
+@inline
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    let g = cell_glyph(cp)
+    if g < 0x80u32 {
+        out.push_byte(g.to_u8())
+    } else if g < 0x800u32 {
+        out.push_byte((0xC0u32 | (g >> 6)).to_u8())
+        out.push_byte((0x80u32 | (g & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xE0u32 | (g >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((g >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (g & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Emits a 1-based CUP cursor move to `(row, col)`.
+@inline
+priv fn push_cup(mut out: std.bytes.Bytes, row: i32, col: i32) {
+    out.push_str("\x1b[")
+    out.push_u64((row + 1).to_u64())
+    out.push_byte(59u8)
+    out.push_u64((col + 1).to_u64())
+    out.push_byte(72u8)
+}
+
+const SYNC_BEGIN: str = "\x1b[?2026h"
+const SYNC_END: str = "\x1b[?2026l"
+const CURSOR_HOME: str = "\x1b[H"
+const SGR_RESET: str = "\x1b[0m"
+
+/// Serializes the whole canvas as one terminal frame:
+///
+/// ```text
+/// ESC[?2026h ESC[H ESC[0m  row0 \r\n row1 ... rowN  ESC[?2026l
+/// ```
+///
+/// The leading `ESC[0m` clears any SGR the invoking shell left active, so frame 0 never
+/// inherits stray colors or bold. Rows are separated by `\r\n` but no newline follows the
+/// last row, so the terminal never scrolls. Every cell is painted, so no erase is needed:
+/// after a full-width row the cursor still sits on the last column, and `ESC[K` would erase
+/// it. `Color.Default` never produces a background escape.
+pub fn render_ansi(c: Canvas) -> std.bytes.Bytes {
+    let cells = c.width.to_u64() * c.height.to_u64()
+    let cap = std.num.min(cells, 16_000_000u64) * 4 + 64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str(SYNC_BEGIN)
+    out.push_str(CURSOR_HOME)
+    out.push_str(SGR_RESET)
+    let pen = 0u8
+    let w = c.width
+    for row in 0..c.height {
+        for col in 0..w {
+            let cell = c.cell_at(col, row)
+            pen = apply_pen(mut out, pen, pen_of(cell))
+            push_utf8(mut out, cell.glyph)
+        }
+        if row + 1 < c.height {
+            out.push_str("\r\n")
+        }
+    }
+    if pen != 0u8 {
+        out.push_str(SGR_RESET)
+    }
+    out.push_str(SYNC_END)
+    out
+}
+
+/// Cell-level ANSI diff serializer between two same-sized canvases.
+///
+/// * Different dimensions fall back to a full `render_ansi(cur)` repaint.
+/// * Zero changed cells returns an empty `Bytes` (nothing written to the PTY).
+/// * Otherwise emits one synchronized update (`ESC[?2026h` ... `ESC[?2026l`) containing only
+///   cursor moves to changed cells, minimal SGR transitions and the changed glyphs. One
+///   changed cell always advances the tracked cursor by exactly one column because every
+///   cell glyph is normalized to a single terminal column.
+/// * `Color.Default` never emits a background fill escape; leaving reverse video uses
+///   `ESC[0m` and re-applies the needed foreground.
+pub fn render_ansi_diff(prev: Canvas, cur: Canvas) -> std.bytes.Bytes {
+    if prev.width != cur.width || prev.height != cur.height {
+        return render_ansi(cur)
+    }
+    let w = cur.width
+    let h = cur.height
+    let wu = w.to_u64()
+    let count = wu * h.to_u64()
+    let out = std.bytes.Bytes.with_capacity(std.num.min(count, 256u64) * 24 + 64)
+    let any = false
+    let pen = 0u8
+    let cur_row: i32 = -1
+    let cur_col: i32 = -1
+    for row in 0..h {
+        let row_base = row.to_u64() * wu
+        for col in 0..w {
+            let idx = row_base + col.to_u64()
+            let cell = cur.cells[idx]
+            if cell != prev.cells[idx] {
+                if !any {
+                    out.push_str(SYNC_BEGIN)
+                    any = true
+                }
+                if cur_row != row || cur_col != col {
+                    push_cup(mut out, row, col)
+                    cur_row = row
+                }
+                pen = apply_pen(mut out, pen, pen_of(cell))
+                push_utf8(mut out, cell.glyph)
+                cur_col = col + 1
+            }
+        }
+    }
+    if !any {
+        return std.bytes.Bytes.new()
+    }
+    if pen != 0u8 {
+        out.push_str(SGR_RESET)
+    }
+    out.push_str(SYNC_END)
+    out
+}

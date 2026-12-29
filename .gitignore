@@ -1,0 +1,5 @@
+.blood/
+hemotop
+.DS_Store
+*.o
+*.a

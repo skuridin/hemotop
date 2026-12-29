@@ -1,0 +1,27 @@
+Package {
+    name: "hemotop"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    entry: "hemotop.main"
+    ffi: Ffi {
+        symbols: ["hemotop_*"]
+        common: Link {
+            c_sources: [
+                "c/bridge_core.c",
+                "c/ioreport_channels.c",
+                "c/ioreport_init.c",
+                "c/ioreport_sample.c",
+                "c/sensors.c",
+                "c/hid.c",
+                "c/power.c",
+                "c/sysmetrics.c",
+                "c/procs.c",
+                "c/tty.c"
+            ]
+            include_dirs: ["c"]
+        }
+        macos: Link {
+            frameworks: ["CoreFoundation", "IOKit"]
+        }
+    }
+}

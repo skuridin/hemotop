@@ -1,0 +1,103 @@
+/// hemotop entry point: fixed read-only Apple Silicon system monitor.
+///
+/// Layout #5 ("vertical") with the terminal's colors, a fixed
+/// 1000 ms telemetry refresh, and interactive read-only process-list navigation. There are no
+/// settings, no CLI flags, no config files and no kill/layout/color/interval controls.
+namespace hemotop
+
+/// Samples one full metric set (`soc`, CPU average, memory, network/disk, processes) and
+/// applies it to `st`. A zero `duration_ms` covers the time since the previous refresh; only
+/// the initial seed waits synchronously for its 50 ms window. A frozen list would discard the
+/// process sample, so it is not taken; the first one after resuming averages over the pause.
+priv fn refresh_metrics(mut st: hemotop.state.AppState, duration_ms: i32) needs { hemotop.ffi.MacBridge } {
+    let soc = hemotop.ffi.sample_soc(duration_ms)
+    let cpu = hemotop.ffi.sample_cpu_avg_pct()
+    let mem = hemotop.ffi.sample_memory()
+    let nd = hemotop.ffi.sample_net_disk()
+    if !st.is_frozen {
+        hemotop.state.apply_processes(mut st, hemotop.ffi.sample_processes(soc.gpu_active_pct))
+    }
+    hemotop.state.apply_soc(mut st, soc, cpu, mem)
+    hemotop.state.apply_net_disk(mut st, move nd)
+}
+
+/// Builds the Layout #5 view from `st` for a `term_w x term_h` terminal, renders a full or
+/// diffed ANSI frame through the persistent double-buffered `renderer`, and writes it only
+/// when non-empty (0 bytes on unchanged frames / ignored keys). Returns false when the TTY
+/// write fails so the main loop can stop instead of spinning on a broken output stream.
+priv fn draw_frame(mut renderer: hemotop.layout.Renderer, st: hemotop.state.AppState, term_w: i32, term_h: i32) -> bool needs { hemotop.ffi.MacBridge } {
+    let view = hemotop.state.build_view(st, term_w, term_h)
+    let frame = renderer.render(view, term_w, term_h)
+    if frame.len() == 0 {
+        return true
+    }
+    hemotop.ffi.tty_write(frame)
+}
+
+/// Program entry: enters raw TTY (restored on every exit path), seeds live metrics, renders
+/// frame 0, then loops on a strictly fixed 1000 ms refresh with an interruptible kqueue wait
+/// until each frame deadline.
+/// Returns 0 on clean quit, 1 on init failure or a fatal TTY write error.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { hemotop.ffi.MacBridge } {
+        if !hemotop.ffi.init() {
+            std.sys.Stdio.eprintln("hemotop could not initialize hardware telemetry.")
+            return 1
+        }
+        defer hemotop.ffi.shutdown()
+        if !hemotop.ffi.tty_enter() {
+            std.sys.Stdio.eprintln("hemotop needs an interactive terminal and writable output.")
+            return 1
+        }
+        defer hemotop.ffi.tty_leave()
+
+        let size = hemotop.ffi.get_terminal_size_or_default()
+        let term_w = size.0
+        let term_h = size.1
+        let info = hemotop.ffi.get_static_info()
+        let st = hemotop.state.new(info, term_w)
+        let renderer = hemotop.layout.Renderer.new()
+        refresh_metrics(mut st, 50)
+        if !draw_frame(mut renderer, st, term_w, term_h) {
+            return 1
+        }
+
+        let next_tick_ms = hemotop.ffi.now_ms() + 1000
+        loop {
+            let remaining = next_tick_ms - hemotop.ffi.now_ms()
+            if remaining <= 0 {
+                let sz = hemotop.ffi.get_terminal_size_or_default()
+                term_w = sz.0
+                term_h = sz.1
+                refresh_metrics(mut st, 0)
+            } else {
+                match hemotop.ffi.tty_poll_event(remaining.to_i32()) {
+                    .None => { continue }
+                    .Resize => {
+                        let sz = hemotop.ffi.get_terminal_size_or_default()
+                        term_w = sz.0
+                        term_h = sz.1
+                    },
+                    other => {
+                        match hemotop.state.process_event(mut st, other, hemotop.state.proc_page_rows(term_w, term_h)) {
+                            .Quit => { return 0 }
+                            .Ignored => { continue }
+                            .Changed => {}
+                        }
+                    },
+                }
+            }
+            if !draw_frame(mut renderer, st, term_w, term_h) {
+                return 1
+            }
+            if remaining <= 0 {
+                let after = hemotop.ffi.now_ms()
+                next_tick_ms = if next_tick_ms + 1000 > after {
+                    next_tick_ms + 1000
+                } else {
+                    after + 1000
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,1140 @@
+/// Tests for `hemotop.layout`: Layout #5 geometry, rendered frames, double-buffered diffs
+/// through a virtual terminal, and control-character / Unicode width safety.
+namespace hemotop.layout
+
+/// Renders Layout #5 through a fresh `Renderer` as one full ANSI frame.
+priv fn render_layout5(view: hemotop.model.Layout5View, width: i32, height: i32) -> std.bytes.Bytes {
+    let r = Renderer.new()
+    r.render(view, width, height)
+}
+
+/// Builds the seven-column sticky header of hemotop's process list (CPU sorted descending).
+priv fn sample_header() -> Vec<hemotop.model.HeaderCol> {
+    [
+        hemotop.model.HeaderCol { text: "  PID" },
+        hemotop.model.HeaderCol { text: "USER    " },
+        hemotop.model.HeaderCol { text: "   MEM" },
+        hemotop.model.HeaderCol { text: "  CPU↓" },
+        hemotop.model.HeaderCol { text: "   GPU" },
+        hemotop.model.HeaderCol { text: "       TIME" },
+        hemotop.model.HeaderCol { text: "CMD" },
+    ]
+}
+
+/// Builds process rows `first` to `count`: odd rows are the current user, row 3 is selected.
+priv fn sample_rows(first: i32, count: i32) -> Vec<hemotop.model.ProcRowView> {
+    let rows = Vec.with_capacity<hemotop.model.ProcRowView>(count.to_u64())
+    let i = first
+    while i <= count {
+        let text = "${i} cmd-${i}"
+        rows.push(hemotop.model.ProcRowView {
+            text,
+            is_current_user: i % 2 == 1,
+            is_selected: i == 3,
+        })
+        i += 1
+    }
+    rows
+}
+
+/// Short titles so every panel's four corners remain visible at normal sizes.
+priv fn short_view() -> hemotop.model.Layout5View {
+    hemotop.model.Layout5View {
+        main_title_left: " mactop  •  Apple M6 ",
+        main_title_right: " v2.1.8 ",
+        main_bottom_center: " Info ",
+        cpu_title: "CPU",
+        cpu_pct: 50,
+        gpu_title: "GPU",
+        gpu_pct: 25,
+        ane_title: "ANE",
+        ane_pct: 12,
+        ane_label: "",
+        mem_title: "MEM",
+        mem_pct: 38,
+        net_disk_lines: ["Net ok"],
+        model_lines: ["Apple M6"],
+        power_lines: ["Total: 5.40 W"],
+        spark_group_title: "Power",
+        spark_inner_title: "Avg",
+        spark_values: [4.0, 8.0],
+        spark_max_val: 8.0,
+        proc_title: "Procs",
+        proc_title_bold: false,
+        proc_header_cols: sample_header(),
+        proc_rows: sample_rows(1, 3),
+        proc_top_row: 1,
+        proc_count: 3,
+    }
+}
+
+/// Realistic mactop Layout #5 view used by the rendering tests.
+priv fn sample_view() -> hemotop.model.Layout5View {
+    hemotop.model.Layout5View {
+        main_title_left: " mactop  •  Apple M6  •  12C (4E+6P+2S) •  40 GPU •  32 GB ",
+        main_title_right: " v2.1.8 ",
+        main_bottom_center: " Info: i | Layout: l | Color: c | BG: b | Exit: q ",
+        cpu_title: "12 Cores (4E/6P/2S) 37.50% @ E1.2/P4.5/S2.3 GHz (52°C)",
+        cpu_pct: 37,
+        gpu_title: "GPU Usage: 25% @ 1120 MHz (48°C)",
+        gpu_pct: 25,
+        ane_title: "ANE Usage: 12.50% @ 1.00 W",
+        ane_pct: 12,
+        ane_label: "",
+        mem_title: "Mem: 12.00 GB / 32.00 GB (Swap: 1.00/2.00 GB) BW: 42.7 GB/s",
+        mem_pct: 38,
+        net_disk_lines: [
+            "Net (1GbE): ↑ 12.3KB/s ↓ 1.2MB/s",
+            "I/O: R 0.0B/s W 1.4MB/s",
+            "Mac HD: 400.2GB/1.0TB (600.1GB free)",
+        ],
+        model_lines: ["Apple M6", "12 Cores", "4 E-Cores", "6 P-Cores", "2 S-Cores", "40 GPU Cores"],
+        power_lines: [
+            "CPU: 2.50 W | GPU: 1.20 W",
+            "ANE: 0.30 W | DRAM: 0.90 W",
+            "System: 0.50 W",
+            "Total: 5.40 W",
+            "Thermals: Nominal",
+            "Uptime: 1h02m03s",
+        ],
+        spark_group_title: "5.40 W Total (Max: 5.94 W)",
+        spark_inner_title: "Avg: 4.10 W | Nominal",
+        spark_values: [0.0, 8.0, 4.0, 2.0, 8.0, 6.0, 1.0, 3.0, 5.0, 7.0, 8.0, 4.0, 0.0, 8.0, 8.0, 2.0, 4.0, 6.0, 8.0, 0.0],
+        spark_max_val: 8.0,
+        proc_title: "Process List (↑/↓ scroll, f freeze)",
+        proc_title_bold: false,
+        proc_header_cols: sample_header(),
+        proc_rows: sample_rows(1, 30),
+        proc_top_row: 1,
+        proc_count: 30,
+    }
+}
+
+/// Asserts that all four corners of `r` are in terminal colors: rounded (`╭╮╰╯`) when
+/// `rounded`, square (`┌┐└┘`) otherwise.
+priv fn assert_corners(c: hemotop.canvas.Canvas, r: hemotop.widgets.Rect, rounded: bool) {
+    let tl = if rounded { "╭" } else { "┌" }
+    let tr = if rounded { "╮" } else { "┐" }
+    let bl = if rounded { "╰" } else { "└" }
+    let br = if rounded { "╯" } else { "┘" }
+    let a = c.cell_at(r.x, r.y)
+    let b = c.cell_at(r.x + r.w - 1, r.y)
+    let d = c.cell_at(r.x, r.y + r.h - 1)
+    let e = c.cell_at(r.x + r.w - 1, r.y + r.h - 1)
+    assert glyph_str(a) == tl && glyph_str(b) == tr && glyph_str(d) == bl && glyph_str(e) == br
+    assert a.fg == .Default && a.bg == .Default && b.fg == .Default && b.bg == .Default
+    assert d.fg == .Default && d.bg == .Default && e.fg == .Default && e.bg == .Default
+}
+
+/// Asserts that the four corners of `r` are square (`┌┐└┘`) glyphs.
+priv fn assert_panel_corners(c: hemotop.canvas.Canvas, r: hemotop.widgets.Rect) {
+    assert_corners(c, r, false)
+}
+
+/// Test helper: decode a cell's scalar glyph.
+priv fn glyph_str(cell: hemotop.canvas.Cell) -> str {
+    std.text.from_scalar(cell.glyph)
+}
+
+/// Test helper: decode the glyph at `(x, y)`.
+priv fn glyph_at(c: hemotop.canvas.Canvas, x: i32, y: i32) -> str {
+    glyph_str(c.cell_at(x, y))
+}
+
+/// Asserts full-frame controls are exclusively our known escapes: no raw C0/DEL bytes,
+/// CR/LF only as row-separating CRLF pairs, and ESC only for synchronized-update, CUP,
+/// SGR and cursor-home sequences. Erase-line is rejected: it would remove the last column.
+priv fn assert_frame_safe(s: str) {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 27u8 {
+            let rest = s[i..n]
+            if rest.starts_with("\x1b[?2026h") {
+                i += 8
+            } else if rest.starts_with("\x1b[?2026l") {
+                i += 8
+            } else if rest.starts_with("\x1b[H") {
+                i += 3
+            } else {
+                // Parameterized ESC[ ... H or ESC[ ... m is allowed only with digits/semicolons.
+                assert b == 27u8 && i + 1 < n && s.byte(i + 1) == 91u8
+                let j = i + 2
+                while j < n && ((s.byte(j) >= 48u8 && s.byte(j) <= 57u8) || s.byte(j) == 59u8 || s.byte(j) == 63u8) {
+                    j += 1
+                }
+                assert j < n && j > i + 2
+                let fin = s.byte(j)
+                assert fin == 72u8 || fin == 109u8
+                i = j + 1
+            }
+        } else if b == 13u8 {
+            assert i + 1 < n && s.byte(i + 1) == 10u8
+            i += 2
+        } else {
+            // No bare LF, no other C0, no DEL.
+            assert b >= 0x20u8 && b != 0x7fu8
+            i += 1
+        }
+    }
+}
+
+test "layout rects at 80x24" {
+    let r = layout5_rects(80, 24)
+    assert r == Layout5Rects {
+        main_block: rect(0, 0, 80, 24),
+        cpu_gauge: rect(1, 1, 31, 2),
+        gpu_gauge: rect(1, 3, 31, 3),
+        ane_gauge: rect(1, 6, 31, 3),
+        memory_gauge: rect(1, 9, 31, 4),
+        network_info: rect(1, 13, 31, 4),
+        model_text: rect(1, 17, 31, 6),
+        process_list: rect(32, 1, 47, 16),
+        power_chart: rect(32, 17, 23, 6),
+        sparkline_group: rect(55, 17, 24, 6),
+    }
+    // The grid tiles the inner area (1, 1) .. (78, 22) with no gaps or overlaps.
+    let inner = r.main_block.inner()
+    assert inner == rect(1, 1, 78, 22)
+    assert r.cpu_gauge.w + r.process_list.w == inner.w
+    assert r.cpu_gauge.h + r.gpu_gauge.h + r.ane_gauge.h + r.memory_gauge.h + r.network_info.h + r.model_text.h == inner.h
+    assert r.process_list.y + r.process_list.h == r.power_chart.y
+    assert r.power_chart.h == inner.y + inner.h - r.power_chart.y
+    assert r.power_chart.x + r.power_chart.w == r.sparkline_group.x
+    assert r.sparkline_group.x + r.sparkline_group.w == inner.x + inner.w
+}
+
+test "layout rects at 120x40" {
+    let r = layout5_rects(120, 40)
+    assert r == Layout5Rects {
+        main_block: rect(0, 0, 120, 40),
+        cpu_gauge: rect(1, 1, 47, 4),
+        gpu_gauge: rect(1, 5, 47, 5),
+        ane_gauge: rect(1, 10, 47, 5),
+        memory_gauge: rect(1, 15, 47, 7),
+        network_info: rect(1, 22, 47, 7),
+        model_text: rect(1, 29, 47, 10),
+        process_list: rect(48, 1, 71, 28),
+        power_chart: rect(48, 29, 35, 10),
+        sparkline_group: rect(83, 29, 36, 10),
+    }
+}
+
+test "layout rects at 160x50" {
+    let r = layout5_rects(160, 50)
+    assert r == Layout5Rects {
+        main_block: rect(0, 0, 160, 50),
+        cpu_gauge: rect(1, 1, 63, 6),
+        gpu_gauge: rect(1, 7, 63, 6),
+        ane_gauge: rect(1, 13, 63, 6),
+        memory_gauge: rect(1, 19, 63, 9),
+        network_info: rect(1, 28, 63, 9),
+        model_text: rect(1, 37, 63, 12),
+        process_list: rect(64, 1, 95, 36),
+        power_chart: rect(64, 37, 47, 12),
+        sparkline_group: rect(111, 37, 48, 12),
+    }
+}
+
+test "layout rects at 10x10 and 93x24" {
+    let t = layout5_rects(10, 10)
+    assert t == Layout5Rects {
+        main_block: rect(0, 0, 10, 10),
+        cpu_gauge: rect(1, 1, 3, 1),
+        gpu_gauge: rect(1, 2, 3, 1),
+        ane_gauge: rect(1, 3, 3, 1),
+        memory_gauge: rect(1, 4, 3, 1),
+        network_info: rect(1, 5, 3, 2),
+        model_text: rect(1, 7, 3, 2),
+        process_list: rect(4, 1, 5, 6),
+        power_chart: rect(4, 7, 2, 2),
+        sparkline_group: rect(6, 7, 3, 2),
+    }
+    let n = layout5_rects(93, 24)
+    assert n == Layout5Rects {
+        main_block: rect(0, 0, 93, 24),
+        cpu_gauge: rect(1, 1, 36, 2),
+        gpu_gauge: rect(1, 3, 36, 3),
+        ane_gauge: rect(1, 6, 36, 3),
+        memory_gauge: rect(1, 9, 36, 4),
+        network_info: rect(1, 13, 36, 4),
+        model_text: rect(1, 17, 36, 6),
+        process_list: rect(37, 1, 55, 16),
+        power_chart: rect(37, 17, 27, 6),
+        sparkline_group: rect(64, 17, 28, 6),
+    }
+}
+
+test "layout rects tiny and degenerate" {
+    let a = layout5_rects(1, 1)
+    assert a.main_block == rect(0, 0, 1, 1)
+    assert a.cpu_gauge == rect(1, 1, 0, 0) && a.process_list == rect(1, 1, 0, 0)
+    assert a.sparkline_group == rect(1, 1, 0, 0) && a.model_text == rect(1, 1, 0, 0)
+    let b = layout5_rects(2, 2)
+    assert b.main_block == rect(0, 0, 2, 2)
+    assert b.cpu_gauge == rect(1, 1, 0, 0) && b.sparkline_group == rect(1, 1, 0, 0)
+    let z = layout5_rects(0, 24)
+    assert z.main_block == rect(0, 0, 0, 24) && z.cpu_gauge == rect(1, 1, 0, 0)
+    let neg = layout5_rects(-7, -3)
+    assert neg.main_block == rect(0, 0, 0, 0) && neg.process_list == rect(1, 1, 0, 0)
+    // 3x3 still lays out the grid: W = H = 1 truncates every ratio below 1 to 0.
+    let m = layout5_rects(3, 3)
+    assert m.main_block == rect(0, 0, 3, 3)
+    assert m.cpu_gauge == rect(1, 1, 0, 0) && m.gpu_gauge == rect(1, 1, 0, 0)
+    assert m.ane_gauge == rect(1, 1, 0, 0) && m.memory_gauge == rect(1, 1, 0, 0)
+    assert m.network_info == rect(1, 1, 0, 0) && m.model_text == rect(1, 1, 0, 1)
+    assert m.process_list == rect(1, 1, 1, 0) && m.power_chart == rect(1, 1, 0, 1)
+    assert m.sparkline_group == rect(1, 1, 1, 1)
+}
+
+test "layout rects tile the inner area across sizes" {
+    let w: i32 = 3
+    while w <= 100 {
+        let h: i32 = 3
+        while h <= 60 {
+            let r = layout5_rects(w, h)
+            let inner = r.main_block.inner()
+            assert inner == rect(1, 1, w - 2, h - 2)
+            // Left column starts at x = 1 with gotui's int((w-2) * 0.4) width; right column fills the rest.
+            assert r.cpu_gauge.x == 1 && r.cpu_gauge.w == ((w - 2).to_f64() * 0.4).to_i32()
+            assert r.process_list.x == r.cpu_gauge.x + r.cpu_gauge.w
+            assert r.process_list.x + r.process_list.w == w - 1
+            // Left column stacks six rows with no gaps or overlaps down to the grid bottom (h - 1).
+            assert r.cpu_gauge.y == 1
+            assert r.gpu_gauge.y == r.cpu_gauge.y + r.cpu_gauge.h
+            assert r.ane_gauge.y == r.gpu_gauge.y + r.gpu_gauge.h
+            assert r.memory_gauge.y == r.ane_gauge.y + r.ane_gauge.h
+            assert r.network_info.y == r.memory_gauge.y + r.memory_gauge.h
+            assert r.model_text.y == r.network_info.y + r.network_info.h
+            assert r.model_text.y + r.model_text.h == h - 1
+            // Right column: process list (3/4) above the bottom row (1/4) split 50/50.
+            assert r.process_list.y == 1
+            assert r.power_chart.y == r.process_list.y + r.process_list.h
+            assert r.sparkline_group.y == r.power_chart.y
+            assert r.power_chart.h == r.sparkline_group.h
+            assert r.sparkline_group.y + r.sparkline_group.h == h - 1
+            assert r.power_chart.x == r.process_list.x
+            assert r.sparkline_group.x == r.power_chart.x + r.power_chart.w
+            assert r.power_chart.w + r.sparkline_group.w == r.process_list.w
+            // Every panel has non-negative extents and stays inside the grid area.
+            let left = [r.cpu_gauge, r.gpu_gauge, r.ane_gauge, r.memory_gauge, r.network_info, r.model_text]
+            for panel in left {
+                assert panel.x == 1 && panel.w >= 0 && panel.h >= 0
+                assert panel.y >= 1 && panel.y + panel.h <= h - 1
+            }
+            let right = [r.process_list, r.power_chart, r.sparkline_group]
+            for panel in right {
+                assert panel.x >= 1 && panel.w >= 0 && panel.h >= 0
+                assert panel.x + panel.w <= w - 1
+                assert panel.y >= 1 && panel.y + panel.h <= h - 1
+            }
+            h += 1
+        }
+        w += 1
+    }
+}
+
+test "layout corners for short-title views" {
+    let sizes: Vec<(i32, i32)> = [(80, 24), (120, 40), (160, 50)]
+    for size in sizes {
+        let (w, h) = size
+        let c = draw_layout5(short_view(), w, h)
+        let r = layout5_rects(w, h)
+        // Rounded outer corners.
+        assert_corners(c, r.main_block, true)
+        // Square inner corners for all nine panels.
+        assert_panel_corners(c, r.cpu_gauge)
+        assert_panel_corners(c, r.gpu_gauge)
+        assert_panel_corners(c, r.ane_gauge)
+        assert_panel_corners(c, r.memory_gauge)
+        assert_panel_corners(c, r.network_info)
+        assert_panel_corners(c, r.model_text)
+        assert_panel_corners(c, r.process_list)
+        assert_panel_corners(c, r.power_chart)
+        assert_panel_corners(c, r.sparkline_group)
+        // Border edges are horizontal/vertical glyphs.
+        assert glyph_at(c, 1, 0) == "─" && glyph_at(c, w - 2, h - 1) == "─"
+        assert glyph_at(c, 0, 1) == "│" && glyph_at(c, w - 1, h - 2) == "│"
+    }
+}
+
+test "layout 80x24 main titles and paragraphs" {
+    let c = draw_layout5(sample_view(), 80, 24)
+    // Outer rounded frame with title slots (left at x+2, right at w - len - 2 = 70).
+    assert glyph_at(c, 0, 0) == "╭" && glyph_at(c, 79, 0) == "╮"
+    assert glyph_at(c, 0, 23) == "╰" && glyph_at(c, 79, 23) == "╯"
+    assert glyph_at(c, 2, 0) == " " && glyph_at(c, 3, 0) == "m" && glyph_at(c, 8, 0) == "p"
+    assert glyph_at(c, 11, 0) == "•" && c.cell_at(11, 0).fg == .Default && c.cell_at(11, 0).bg == .Default
+    assert glyph_at(c, 70, 0) == " " && glyph_at(c, 71, 0) == "v" && glyph_at(c, 77, 0) == " "
+    // Bottom-center (50 chars) centered at (80 - 50) / 2 = 15 spans 15..64.
+    assert glyph_at(c, 14, 23) == "─" && glyph_at(c, 15, 23) == " " && glyph_at(c, 16, 23) == "I"
+    assert glyph_at(c, 38, 23) == "C" && glyph_at(c, 65, 23) == "─"
+
+    // The two-row CPU gauge retains its label and uses 37% of the bottom rule.
+    assert c.cell_at(11, 2).bg == .Reverse && c.cell_at(12, 2).bg == .Default
+    // Fixed panel titles (top-left at rect.x + 2).
+    assert glyph_at(c, 3, 13) == "N" && c.cell_at(3, 13).fg == .Default
+    assert glyph_at(c, 3, 14) == "e" && glyph_at(c, 16, 13) == "k"
+    assert glyph_at(c, 3, 17) == "A" && c.cell_at(3, 17).fg == .Default
+    assert glyph_at(c, 34, 17) == "P" && c.cell_at(34, 17).fg == .Default
+    assert glyph_at(c, 57, 17) == "5" && glyph_at(c, 34, 1) == "P"
+
+    // Network & Disk inner (2, 14, 29, 2): line 1 wraps at inner_w 29; the third line is clipped.
+    assert glyph_at(c, 2, 14) == "N" && c.cell_at(2, 14).fg == .Default && c.cell_at(2, 14).bg == .Default
+    assert glyph_at(c, 25, 14) == "↓" && glyph_at(c, 26, 14) == " "
+    assert glyph_at(c, 2, 15) == "1" && glyph_at(c, 8, 15) == "s" && glyph_at(c, 9, 15) == " "
+    // Apple Silicon inner (2, 18, 29, 4): four of the six model lines fit.
+    assert glyph_at(c, 2, 18) == "A" && glyph_at(c, 2, 19) == "1" && glyph_at(c, 2, 20) == "4"
+    assert glyph_at(c, 2, 21) == "6" && glyph_at(c, 4, 21) == "P" && glyph_at(c, 5, 21) == "-"
+    assert glyph_at(c, 20, 21) == " " && glyph_at(c, 2, 22) == "─"
+    // Power Usage inner (33, 18, 21, 4): lines wrap at inner_w 21.
+    assert glyph_at(c, 33, 18) == "C" && glyph_at(c, 50, 18) == ":" && glyph_at(c, 51, 18) == " "
+    assert glyph_at(c, 33, 19) == "1" && glyph_at(c, 38, 19) == "W" && glyph_at(c, 39, 19) == " "
+    assert glyph_at(c, 33, 20) == "A" && glyph_at(c, 51, 20) == ":" && glyph_at(c, 52, 20) == " "
+    assert glyph_at(c, 33, 21) == "0" && glyph_at(c, 38, 21) == "W" && glyph_at(c, 39, 21) == " "
+}
+
+test "layout 120x40 gauge bars and label contrast" {
+    let c = draw_layout5(sample_view(), 120, 40)
+    // CPU gauge rect (1, 1, 47, 4): inner (2, 2, 45, 2); 37 * 45 / 100 = 16.
+    assert c.cell_at(2, 2).bg == .Reverse && c.cell_at(17, 2).bg == .Reverse && c.cell_at(18, 2).bg == .Default
+    assert c.cell_at(2, 3).bg == .Reverse && c.cell_at(17, 3).bg == .Reverse && c.cell_at(18, 3).bg == .Default
+    // Label "37%" at x = 2 + 22 - 1 = 23, y = 2: outside the 16-cell bar -> default fg/bg.
+    assert glyph_at(c, 23, 2) == "3" && c.cell_at(23, 2).fg == .Default && c.cell_at(23, 2).bg == .Default
+    assert glyph_at(c, 24, 2) == "7" && glyph_at(c, 25, 2) == "%"
+    assert glyph_at(c, 23, 3) == " " && c.cell_at(23, 3).bg == .Default
+    // GPU gauge rect (1, 5, 47, 5): inner (2, 6, 45, 3); 25 * 45 / 100 = 11; label y = 7.
+    assert c.cell_at(2, 6).bg == .Reverse && c.cell_at(12, 6).bg == .Reverse && c.cell_at(13, 6).bg == .Default
+    assert c.cell_at(2, 8).bg == .Reverse && c.cell_at(12, 8).bg == .Reverse && c.cell_at(13, 8).bg == .Default
+    assert glyph_at(c, 23, 7) == "2" && glyph_at(c, 24, 7) == "5" && glyph_at(c, 25, 7) == "%"
+    assert c.cell_at(23, 7).fg == .Default && c.cell_at(23, 7).bg == .Default
+    // ANE gauge rect (1, 10, 47, 5): inner (2, 11, 45, 3); 12 * 45 / 100 = 5; label y = 12.
+    assert c.cell_at(2, 11).bg == .Reverse && c.cell_at(6, 11).bg == .Reverse && c.cell_at(7, 11).bg == .Default
+    assert glyph_at(c, 23, 12) == "1" && glyph_at(c, 24, 12) == "2" && glyph_at(c, 25, 12) == "%"
+    // Memory gauge rect (1, 15, 47, 7): inner (2, 16, 45, 5); 38 * 45 / 100 = 17; label y = 18.
+    assert c.cell_at(2, 16).bg == .Reverse && c.cell_at(18, 16).bg == .Reverse && c.cell_at(19, 16).bg == .Default
+    assert c.cell_at(2, 20).bg == .Reverse && c.cell_at(18, 20).bg == .Reverse && c.cell_at(19, 20).bg == .Default
+    assert glyph_at(c, 23, 18) == "3" && glyph_at(c, 24, 18) == "8" && glyph_at(c, 25, 18) == "%"
+    assert c.cell_at(23, 18).fg == .Default && c.cell_at(23, 18).bg == .Default
+    // Square panel corners retain default colors even where long titles overwrite top border cells.
+    assert glyph_at(c, 1, 4) == "└" && glyph_at(c, 47, 4) == "┘"
+    assert glyph_at(c, 1, 1) == "┌"
+}
+
+test "layout ane custom label reverse video" {
+    // Full ANE bar with custom label "ON": label cells are reverse video, ANSI emits ESC[7m.
+    let base = sample_view()
+    let v = hemotop.model.Layout5View {
+        ane_title: "ANE: ON",
+        ane_pct: 100,
+        ane_label: "ON",
+        ..base
+    }
+    let c = draw_layout5(v, 120, 40)
+    // ANE inner (2, 11, 45, 3): bar covers all 45 columns; label "ON" at x = 2 + 22 - 1 = 23, y = 12.
+    assert c.cell_at(2, 11).bg == .Reverse && c.cell_at(46, 11).bg == .Reverse
+    assert glyph_at(c, 23, 12) == "O" && c.cell_at(23, 12).fg == .Default && c.cell_at(23, 12).bg == .Reverse
+    assert glyph_at(c, 24, 12) == "N" && c.cell_at(24, 12).fg == .Default && c.cell_at(24, 12).bg == .Reverse
+    assert glyph_at(c, 1, 10) == "┌" && glyph_at(c, 47, 10) == "┐"
+    assert glyph_at(c, 3, 10) == "A" && c.cell_at(3, 10).fg == .Default
+
+    // Zero percent with custom label "idle": nothing filled, label in default colors.
+    let base2 = sample_view()
+    let v2 = hemotop.model.Layout5View {
+        ane_title: "ANE: idle",
+        ane_pct: 0,
+        ane_label: "idle",
+        ..base2
+    }
+    let c2 = draw_layout5(v2, 120, 40)
+    // label "idle" at x = 2 + 22 - 2 = 22, y = 12.
+    assert glyph_at(c2, 22, 12) == "i" && glyph_at(c2, 23, 12) == "d"
+    assert glyph_at(c2, 24, 12) == "l" && glyph_at(c2, 25, 12) == "e"
+    assert c2.cell_at(22, 12).fg == .Default && c2.cell_at(22, 12).bg == .Default
+    assert c2.cell_at(2, 11).bg == .Default && c2.cell_at(46, 11).bg == .Default
+
+    // The rendered ANSI frame carries the reverse video label code.
+    let s = render_layout5(v, 120, 40).to_str()?
+    assert s.contains("\x1b[7m")
+}
+
+test "layout bottom center renders when provided and omits when empty" {
+    // Empty bottom-center leaves the bottom border unbroken.
+    let v_empty = sample_view()
+    v_empty.main_bottom_center = ""
+    let a = draw_layout5(v_empty, 92, 24)
+    for x: i32 in 1..91 {
+        assert glyph_at(a, x, 23) == "─"
+    }
+    // Non-empty bottom-center renders centered at (93 - 50) / 2 = 21.
+    let b = draw_layout5(sample_view(), 93, 24)
+    assert glyph_at(b, 20, 23) == "─" && glyph_at(b, 21, 23) == " " && glyph_at(b, 22, 23) == "I"
+    assert glyph_at(b, 23, 23) == "n" && glyph_at(b, 24, 23) == "f" && glyph_at(b, 25, 23) == "o"
+    assert glyph_at(b, 26, 23) == ":" && glyph_at(b, 30, 23) == "|"
+    assert glyph_at(b, 40, 23) == "l" && glyph_at(b, 45, 23) == "o"
+    assert glyph_at(b, 70, 23) == " " && glyph_at(b, 71, 23) == "─"
+    assert glyph_at(b, 91, 23) == "─" && glyph_at(b, 92, 23) == "╯"
+    // At 120 columns it starts at (120 - 50) / 2 = 35.
+    let c = draw_layout5(sample_view(), 120, 24)
+    assert glyph_at(c, 35, 23) == " " && glyph_at(c, 36, 23) == "I" && glyph_at(c, 84, 23) == " "
+    assert glyph_at(c, 85, 23) == "─"
+}
+
+test "layout process list and arrows in full frame" {
+    let c = draw_layout5(sample_view(), 80, 24)
+    // Process list rect (32, 1, 47, 16): inner (33, 2, 45, 14): header y = 2, data y = 3..15.
+    assert glyph_at(c, 32, 1) == "┌" && glyph_at(c, 32, 16) == "└" && glyph_at(c, 78, 16) == "┘"
+    // Title at x + 2 = 34, clipped at rect right; process title is not bold.
+    assert glyph_at(c, 34, 1) == "P" && c.cell_at(34, 1).fg == .Default && !c.cell_at(34, 1).bold
+    // Header: "  PID|USER    |   MEM|  CPU↓|   GPU|       TIME|..." reverse video,
+    // clipped at inner_w = 45 (cols 33..77).
+    assert glyph_at(c, 33, 2) == " " && c.cell_at(33, 2).fg == .Default && c.cell_at(33, 2).bg == .Reverse
+    assert glyph_at(c, 35, 2) == "P" && glyph_at(c, 38, 2) == "|" && glyph_at(c, 39, 2) == "U"
+    assert glyph_at(c, 47, 2) == "|" && glyph_at(c, 54, 2) == "|" && glyph_at(c, 51, 2) == "M"
+    assert glyph_at(c, 60, 2) == "↓" && c.cell_at(60, 2).fg == .Default && c.cell_at(60, 2).bg == .Reverse
+    assert glyph_at(c, 61, 2) == "|" && glyph_at(c, 68, 2) == "|"
+    assert glyph_at(c, 76, 2) == "T" && glyph_at(c, 77, 2) == "I"
+    assert c.cell_at(77, 2).fg == .Default && c.cell_at(77, 2).bg == .Reverse
+    assert glyph_at(c, 78, 2) == "│"
+    // Row 1 (y = 3, odd -> current user): terminal defaults.
+    assert glyph_at(c, 33, 3) == "1" && c.cell_at(33, 3).fg == .Default && c.cell_at(33, 3).bg == .Default
+    assert glyph_at(c, 35, 3) == "c" && glyph_at(c, 39, 3) == "1" && glyph_at(c, 40, 3) == " "
+    assert glyph_at(c, 77, 3) == " "
+    assert c.cell_at(77, 3).fg == .Default && c.cell_at(77, 3).bg == .Default
+    // Row 2 (y = 4, even -> other user): Dim on Default.
+    assert glyph_at(c, 33, 4) == "2" && c.cell_at(33, 4).fg == .Dim && c.cell_at(33, 4).bg == .Default
+    // Row 3 (y = 5, selected): "3 cmd-3" then padded with reverse video across inner_w = 45.
+    for x: i32 in 33..78 {
+        let cell = c.cell_at(x, 5)
+        assert cell.fg == .Default && cell.bg == .Reverse
+    }
+    assert glyph_at(c, 33, 5) == "3" && glyph_at(c, 39, 5) == "3" && glyph_at(c, 40, 5) == " "
+    // Rows 4..13: y = 6..15; row 13 ("13 cmd-13") sits on y = 15.
+    assert glyph_at(c, 33, 14) == "1" && glyph_at(c, 34, 14) == "2" && glyph_at(c, 36, 14) == "c"
+    assert glyph_at(c, 33, 15) == "1" && glyph_at(c, 34, 15) == "3" && glyph_at(c, 36, 15) == "c"
+    // More rows below -> ▼ terminal defaults at (inner_right - 1, inner_bottom - 1) = (77, 15).
+    assert glyph_at(c, 77, 15) == "▼" && c.cell_at(77, 15).fg == .Default && c.cell_at(77, 15).bg == .Default
+    // Scrolled to top_row = 5: first row is "5 cmd-5", ▲ appears at (77, 3).
+    let base = sample_view()
+    let v = hemotop.model.Layout5View { proc_rows: sample_rows(5, 30), proc_top_row: 5, ..base }
+    let s = draw_layout5(v, 80, 24)
+    assert glyph_at(s, 33, 3) == "5" && glyph_at(s, 34, 3) == " " && glyph_at(s, 35, 3) == "c"
+    assert glyph_at(s, 77, 3) == "▲" && s.cell_at(77, 3).fg == .Default && s.cell_at(77, 3).bg == .Default
+    // y = 4 shows row 6 (other user, Dim); y = 5 shows row 7 (current user, default).
+    assert glyph_at(s, 33, 4) == "6" && s.cell_at(33, 4).fg == .Dim
+    assert glyph_at(s, 33, 5) == "7" && s.cell_at(33, 5).fg == .Default
+    assert glyph_at(s, 77, 15) == "▼" && s.cell_at(77, 15).fg == .Default
+    // Bold title flows through from the view.
+    let base2 = sample_view()
+    let bv = hemotop.model.Layout5View {
+        proc_title: " Search: me_ (Esc to clear) ",
+        proc_title_bold: true,
+        ..base2
+    }
+    let b = draw_layout5(bv, 80, 24)
+    // The title starts with a space at x + 2 = 34, so 'S' sits at col 35; both cells are bold.
+    assert glyph_at(b, 34, 1) == " " && glyph_at(b, 35, 1) == "S"
+    assert b.cell_at(35, 1).bold && b.cell_at(35, 1).fg == .Default && b.cell_at(35, 1).bg == .Default
+    assert b.cell_at(34, 1).bold && b.cell_at(34, 2).bold == false
+}
+
+test "layout sparkline group in full frame" {
+    let c = draw_layout5(sample_view(), 80, 24)
+    // sparklineGroup rect (55, 17, 24, 6): inner (56, 18, 22, 4); title row y = 18, line y = 19..21.
+    assert glyph_at(c, 55, 17) == "┌" && glyph_at(c, 55, 22) == "└" && glyph_at(c, 78, 22) == "┘"
+    // Group title at x + 2 = 57; inner title "Avg: 4.10 W | Nominal" (21 cols) at (56, 18).
+    assert glyph_at(c, 57, 17) == "5" && c.cell_at(57, 17).fg == .Default
+    assert glyph_at(c, 56, 18) == "A" && c.cell_at(56, 18).fg == .Default && c.cell_at(56, 18).bg == .Default
+    assert glyph_at(c, 76, 18) == "l" && glyph_at(c, 77, 18) == " "
+    // Values 0..19 use all 20 left columns; bar_height = 3, bottom row y = 21.
+    // Three rows give levels 0..2 for the 20 values.
+    let expected = [" ╭╮ ╭─╮  ╭─╮ ╭─╮ ╭─╮", " │╰─╯ │╭─╯ ╰╮│ ╰─╯ │", "─╯    ╰╯    ╰╯     ╰"]
+    for row: i32 in 0..3 {
+        let x: i32 = 56
+        for cp: u32 in expected[row.to_u64()].chars() {
+            assert c.cell_at(x, row + 19).glyph == cp
+            x += 1
+        }
+        assert x == 76
+    }
+    // Columns 20 and 21 have no value -> blank below the inner title.
+    assert glyph_at(c, 76, 21) == " " && glyph_at(c, 77, 21) == " "
+    assert glyph_at(c, 76, 19) == " " && glyph_at(c, 77, 19) == " "
+    // Line cells are in terminal colors; bottom border stays intact.
+    assert c.cell_at(57, 19).fg == .Default && c.cell_at(57, 19).bg == .Default
+    assert glyph_at(c, 56, 22) == "─" && glyph_at(c, 77, 22) == "─"
+}
+
+test "layout tiny sizes render safely" {
+    // 1x1: only mainBlock's rounded frame -> single vertical stroke cell.
+    let one = draw_layout5(sample_view(), 1, 1)
+    assert one.width == 1 && one.height == 1
+    assert glyph_at(one, 0, 0) == "│" && one.cell_at(0, 0).fg == .Default && one.cell_at(0, 0).bg == .Default
+    let s1 = render_layout5(sample_view(), 1, 1).to_str()?
+    assert s1 == "\x1b[?2026h\x1b[H\x1b[0m│\x1b[?2026l"
+
+    // 2x2: rounded corners, no grid, no titles overwriting the frame.
+    let two = draw_layout5(sample_view(), 2, 2)
+    assert_corners(two, rect(0, 0, 2, 2), true)
+    let s2 = render_layout5(sample_view(), 2, 2).to_str()?
+    assert s2 == "\x1b[?2026h\x1b[H\x1b[0m╭╮\r\n╰╯\x1b[?2026l"
+
+    // 1x4 and 4x1: degenerate frames stay single-column / single-row.
+    let thin = draw_layout5(sample_view(), 1, 4)
+    for y: i32 in 0..4 {
+        assert glyph_at(thin, 0, y) == "│"
+    }
+    let flat = draw_layout5(sample_view(), 4, 1)
+    for x: i32 in 0..4 {
+        assert glyph_at(flat, x, 0) == "─"
+    }
+
+    // Zero and negative sizes: empty synchronized frame, no rows and no trap.
+    let empty = render_layout5(sample_view(), 0, 0).to_str()?
+    assert empty == "\x1b[?2026h\x1b[H\x1b[0m\x1b[?2026l"
+    let neg = render_layout5(sample_view(), -5, -3).to_str()?
+    assert neg == "\x1b[?2026h\x1b[H\x1b[0m\x1b[?2026l"
+}
+
+test "layout 10x10 and 3x3 grid renders safely" {
+    // 10x10: rects are the small tiling from layout5_rects; titles clip to each panel.
+    let c = draw_layout5(sample_view(), 10, 10)
+    // Top border: top-left title at x=2 then top-right title clamped to 0..7 (" v2.1.8 ") wins cols 0..7.
+    assert glyph_at(c, 0, 0) == " " && glyph_at(c, 1, 0) == "v" && glyph_at(c, 7, 0) == " "
+    // Bottom border: the bottom-center hint clamped to 0 fills all 10 cols.
+    assert glyph_at(c, 0, 9) == " " && glyph_at(c, 1, 9) == "I" && glyph_at(c, 7, 9) == "i"
+    assert glyph_at(c, 9, 9) == "|"
+    // Left column CPU rect (1, 1, 3, 1): width 3 has no room between corners for a title.
+    assert glyph_at(c, 1, 1) == "─" && glyph_at(c, 2, 1) == "─" && glyph_at(c, 3, 1) == "─"
+    // GPU rect (1, 2, 3, 1): width 3 preserves border edge.
+    assert glyph_at(c, 1, 2) == "─" && glyph_at(c, 3, 2) == "─"
+    // Network rect (1, 5, 3, 2): frame corners preserved cleanly.
+    assert glyph_at(c, 1, 5) == "┌" && glyph_at(c, 2, 5) == "─" && glyph_at(c, 3, 5) == "┐"
+    assert glyph_at(c, 1, 6) == "└" && glyph_at(c, 3, 6) == "┘"
+    // Process list rect (4, 1, 5, 6): "┌─Pr┐" top, corners/edges preserved, header clipped to inner_w = 3.
+    assert glyph_at(c, 4, 1) == "┌" && glyph_at(c, 5, 1) == "─" && glyph_at(c, 6, 1) == "P"
+    assert glyph_at(c, 8, 1) == "┐" && glyph_at(c, 4, 2) == "│" && glyph_at(c, 8, 2) == "│"
+    assert glyph_at(c, 5, 2) == " " && c.cell_at(5, 2).fg == .Default && c.cell_at(5, 2).bg == .Reverse
+    assert glyph_at(c, 7, 2) == "P" && c.cell_at(7, 2).bg == .Reverse
+    assert glyph_at(c, 4, 6) == "└" && glyph_at(c, 5, 6) == "─" && glyph_at(c, 8, 6) == "┘"
+    // Data rows y = 3..5 clipped to 3 cols; ▼ at (inner_right - 1, inner_bottom - 1) = (7, 5).
+    assert glyph_at(c, 5, 3) == "1" && glyph_at(c, 6, 3) == " " && glyph_at(c, 7, 3) == "c"
+    assert glyph_at(c, 5, 4) == "2" && c.cell_at(5, 4).fg == .Dim
+    assert glyph_at(c, 5, 5) == "3" && c.cell_at(5, 5).fg == .Default && c.cell_at(5, 5).bg == .Reverse
+    assert glyph_at(c, 7, 5) == "▼" && c.cell_at(7, 5).fg == .Default
+    // Bottom-right row: powerChart (4, 7, 2, 2) and spark (6, 7, 3, 2) preserve all corners cleanly.
+    assert glyph_at(c, 4, 7) == "┌" && glyph_at(c, 5, 7) == "┐"
+    assert glyph_at(c, 4, 8) == "└" && glyph_at(c, 5, 8) == "┘"
+    assert glyph_at(c, 6, 7) == "┌" && glyph_at(c, 7, 7) == "─" && glyph_at(c, 8, 7) == "┐"
+    assert glyph_at(c, 6, 8) == "└" && glyph_at(c, 7, 8) == "─" && glyph_at(c, 8, 8) == "┘"
+
+    // 3x3: W = H = 1; titles clamped to col 0 overwrite the border; the single spark cell is a vertical stroke.
+    let m = draw_layout5(sample_view(), 3, 3)
+    assert glyph_at(m, 0, 0) == " " && glyph_at(m, 1, 0) == "v" && glyph_at(m, 2, 0) == "2"
+    assert glyph_at(m, 1, 1) == "│" && m.cell_at(1, 1).fg == .Default
+    assert glyph_at(m, 0, 2) == " " && glyph_at(m, 1, 2) == "I" && glyph_at(m, 2, 2) == "n"
+    // 3x3 ANSI output still has exactly 3 rows and no CRLF after the last row.
+    let s = render_layout5(sample_view(), 3, 3).to_str()?
+    assert std.text.count(s, "\r\n") == 2 && s.ends_with("\x1b[?2026l")
+    assert_frame_safe(s)
+}
+
+test "layout ansi frame and default background invariants" {
+    let c = draw_layout5(sample_view(), 80, 24)
+    // Background audit: only gauge bars, the sticky header and the selected row use reverse video;
+    // every other cell keeps the terminal default background (no spurious fill).
+    let reversed_cells: i32 = 0
+    for y: i32 in 0..24 {
+        for x: i32 in 0..80 {
+            let cell = c.cell_at(x, y)
+            assert cell.bg == .Default || cell.bg == .Reverse
+            if cell.bg == .Reverse {
+                reversed_cells += 1
+            }
+        }
+    }
+    // CPU rule 10 + GPU 7 + ANE 3 + memory 22 + header row 45 + selected row 45 = 132.
+    assert reversed_cells == 132
+    // Corners and blank interior cells never carry a background.
+    assert c.cell_at(0, 0).bg == .Default && c.cell_at(79, 23).bg == .Default
+    assert c.cell_at(79, 23).fg == .Default
+    assert c.cell_at(1, 5).bg == .Default && c.cell_at(10, 12).bg == .Default
+    assert c.cell_at(40, 8).bg == .Default && c.cell_at(45, 12).bg == .Default
+    // Model paragraph cells: in terminal colors.
+    let p = c.cell_at(2, 19)
+    assert glyph_str(p) == "1" && p.fg == .Default && p.bg == .Default
+
+    // ANSI frame: synchronized output, cursor home, inherited-SGR reset, 24 rows, CRLF only between rows.
+    let s = render_layout5(sample_view(), 80, 24).to_str()?
+    assert s.starts_with("\x1b[?2026h\x1b[H\x1b[0m")
+    assert s.ends_with("╯\x1b[?2026l")
+    assert std.text.count(s, "\r\n") == 23
+    assert !s.contains("\x1b[48;") && !s.contains("\x1b[40m")
+    assert !s.contains("\x1b[32m") && !s.contains("\x1b[42m")
+    assert !s.contains("\x1b[38;") && !s.contains("\x1b[30m")
+    assert s.contains("\x1b[7m") && s.contains("\x1b[2m")
+    assert s.contains("•") && s.contains("↑") && s.contains("↓")       // multi-byte glyphs survive
+    assert s.contains("▲") == false && s.contains("▼")                 // only ▼ is on screen at top_row 1
+    // Rows are separated by CRLF; no row contains a bare newline.
+    assert std.text.count(s, "\n") == 23
+    assert_frame_safe(s)
+}
+
+test "layout sanitizes untrusted names and wide unicode in full frames" {
+    let base = sample_view()
+    let zw = std.text.from_scalar(0x0301u32)
+    let c1 = std.text.from_scalar(0x9bu32)
+    let bad_rows: Vec<hemotop.model.ProcRowView> = [
+        hemotop.model.ProcRowView { text: "1 数e${zw}x\x1b[31m\x07${c1} cmd", is_current_user: true, is_selected: true },
+        hemotop.model.ProcRowView { text: "2 \x1b[2J数据\x1b[0m😀", is_current_user: false, is_selected: false },
+    ]
+    let v = hemotop.model.Layout5View {
+        main_title_left: " \x1b[2Jdata • 数",
+        main_title_right: " \x1b[31m v9 ",
+        main_bottom_center: " Info \x1b[31m数据\x07 ",
+        net_disk_lines: ["vol \x1b[31m数据\x07: 1", "I/O ok", "Mac HD ok"],
+        model_lines: ["M6 数", "2 Cores"],
+        power_lines: ["CPU: 1 W", "Total: 2 W"],
+        spark_group_title: "Power \x1b[31m数",
+        spark_inner_title: "Avg ${c1}数据",
+        ane_title: "ANE \x1b[31m数据",
+        ane_pct: 100,
+        ane_label: "数\x1b[31m",
+        proc_title: "Procs \x1b[2J数据",
+        proc_header_cols: [
+            hemotop.model.HeaderCol { text: "数PID" },
+            hemotop.model.HeaderCol { text: "CMD" },
+        ],
+        proc_rows: bad_rows,
+        proc_count: 2,
+        ..base
+    }
+    let c = draw_layout5(v, 120, 40)
+    // Every cell in the grid is a single safe column: no control, DEL, C1 or zero-width glyph.
+    for y: i32 in 0..40 {
+        for x: i32 in 0..120 {
+            let g = c.cell_at(x, y).glyph
+            assert g >= 0x20u32 && g != 0x7fu32 && !(g >= 0x80u32 && g <= 0x9fu32)
+            assert !hemotop.canvas.is_zero_width_scalar(g)
+        }
+    }
+    // Main title " \x1b[2Jdata • 数" at x = 2: ESC becomes a space, wide scalar becomes '?'.
+    assert glyph_at(c, 3, 0) == " " && glyph_at(c, 4, 0) == "[" && glyph_at(c, 5, 0) == "2"
+    assert glyph_at(c, 6, 0) == "J" && glyph_at(c, 7, 0) == "d"
+    assert glyph_at(c, 12, 0) == "•" && glyph_at(c, 14, 0) == "?" && glyph_at(c, 15, 0) == "─"
+    // Network volume-style line at inner (2, 23): "vol " + ESC(space) + "[31m" + ?? + BEL(space) + ':'.
+    assert glyph_at(c, 2, 23) == "v" && glyph_at(c, 5, 23) == " "
+    assert glyph_at(c, 6, 23) == " " && glyph_at(c, 7, 23) == "["
+    assert glyph_at(c, 8, 23) == "3" && glyph_at(c, 9, 23) == "1" && glyph_at(c, 10, 23) == "m"
+    assert glyph_at(c, 11, 23) == "?" && glyph_at(c, 12, 23) == "?"
+    assert glyph_at(c, 13, 23) == " " && glyph_at(c, 14, 23) == ":"
+    // ANE label "数 ESC [ 3 1 m" = 6 display columns, centered at x = 2 + 22 - 3 = 21.
+    assert glyph_at(c, 21, 12) == "?" && glyph_at(c, 22, 12) == " "
+    assert glyph_at(c, 23, 12) == "[" && glyph_at(c, 24, 12) == "3"
+    // Process list header "数PID": wide scalar is '?' then PID, then '|' separator.
+    assert glyph_at(c, 49, 2) == "?" && glyph_at(c, 50, 2) == "P"
+    assert glyph_at(c, 51, 2) == "I" && glyph_at(c, 52, 2) == "D" && glyph_at(c, 53, 2) == "|"
+    // Selected row: "1 数e◌́x ESC [31m BEL C1 cmd" with zero-width mark skipped.
+    assert glyph_at(c, 49, 3) == "1" && glyph_at(c, 50, 3) == " "
+    assert glyph_at(c, 51, 3) == "?" && glyph_at(c, 52, 3) == "e"
+    assert glyph_at(c, 53, 3) == "x" && glyph_at(c, 54, 3) == " "
+    assert glyph_at(c, 55, 3) == "[" && glyph_at(c, 58, 3) == "m"
+    assert glyph_at(c, 59, 3) == " " && glyph_at(c, 60, 3) == " "
+    assert glyph_at(c, 61, 3) == " " && glyph_at(c, 62, 3) == "c"
+    // Second row: ESC[2J becomes spaces, CJK -> "??", ESC[0m spaces, emoji -> '?'.
+    assert glyph_at(c, 49, 4) == "2" && glyph_at(c, 50, 4) == " "
+    assert glyph_at(c, 51, 4) == " " && glyph_at(c, 52, 4) == "["
+    assert glyph_at(c, 53, 4) == "2" && glyph_at(c, 54, 4) == "J"
+    assert glyph_at(c, 55, 4) == "?" && glyph_at(c, 56, 4) == "?"
+    assert glyph_at(c, 57, 4) == " " && glyph_at(c, 58, 4) == "["
+    assert glyph_at(c, 59, 4) == "0" && glyph_at(c, 60, 4) == "m" && glyph_at(c, 61, 4) == "?"
+
+    // Rendered full frame: only our known escapes; no injected sequences or raw controls.
+    let s = render_layout5(v, 120, 40).to_str()?
+    assert s.starts_with("\x1b[?2026h\x1b[H\x1b[0m")
+    assert !s.contains("\x1b[31m") && !s.contains("\x1b[2J") && !s.contains("\x07")
+    assert !s.contains(c1) && !s.contains("\x7f")
+    assert std.text.count(s, "\r\n") == 39
+    assert std.text.count(s, "\r") == 39 && std.text.count(s, "\n") == 39
+    assert_frame_safe(s)
+}
+
+/// Virtual terminal cell used by the diff-application tests.
+@derive(Copy, Eq)
+priv struct VtCell {
+    glyph: u32
+    fg: hemotop.canvas.Color
+    bg: hemotop.canvas.Color
+    bold: bool
+}
+
+/// Minimal virtual terminal (grid + cursor + pen) that applies full frames and diffs.
+priv struct VtScreen {
+    w: i32
+    h: i32
+    cells: Vec<VtCell>
+    row: i32
+    col: i32
+    fg: hemotop.canvas.Color
+    bg: hemotop.canvas.Color
+    bold: bool
+}
+
+priv fn vt_blank() -> VtCell {
+    VtCell { glyph: 32u32, fg: .Default, bg: .Default, bold: false }
+}
+
+priv fn vt_screen(w: i32, h: i32) -> VtScreen {
+    VtScreen {
+        w,
+        h,
+        cells: Vec.filled<VtCell>(w.to_u64() * h.to_u64(), vt_blank()),
+        row: 0,
+        col: 0,
+        fg: .Default,
+        bg: .Default,
+        bold: false,
+    }
+}
+
+priv fn vt_clear_row(mut s: VtScreen) {
+    if s.row < 0 || s.row >= s.h {
+        return
+    }
+    let x = s.col
+    if x < 0 {
+        x = 0
+    }
+    while x < s.w {
+        s.cells.items.set(
+            s.row.to_u64() * s.w.to_u64() + x.to_u64(),
+            VtCell { glyph: 32u32, fg: s.fg, bg: s.bg, bold: s.bold },
+        )
+        x += 1
+    }
+}
+
+priv fn vt_write(mut s: VtScreen, cp: u32) {
+    if s.row >= 0 && s.row < s.h && s.col >= 0 && s.col < s.w {
+        s.cells.items.set(
+            s.row.to_u64() * s.w.to_u64() + s.col.to_u64(),
+            VtCell { glyph: cp, fg: s.fg, bg: s.bg, bold: s.bold },
+        )
+    }
+    s.col += 1
+}
+
+priv fn vt_sgr(mut s: VtScreen, params: Vec<i32>) {
+    if params.is_empty() {
+        s.fg = .Default
+        s.bg = .Default
+        s.bold = false
+        return
+    }
+    let i: u64 = 0
+    while i < params.len() {
+        let p = params[i]
+        if p == 0 {
+            s.fg = .Default
+            s.bg = .Default
+            s.bold = false
+            i += 1
+        } else if p == 1 {
+            s.bold = true
+            i += 1
+        } else if p == 2 {
+            s.fg = .Dim
+            i += 1
+        } else if p == 7 {
+            s.bg = .Reverse
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Applies ANSI bytes (full frame or diff) to the virtual terminal.
+priv fn vt_apply(mut s: VtScreen, data: [u8]) {
+    let i: u64 = 0
+    let n = data.len()
+    while i < n {
+        let b = data[i]
+        if b == 27u8 {
+            if i + 1 < n && data[i + 1] == 91u8 {
+                i += 2
+                if i < n && data[i] == 63u8 {
+                    // Private synchronized-output sequence: skip to final h/l.
+                    while i < n && data[i] != 104u8 && data[i] != 108u8 {
+                        i += 1
+                    }
+                    if i < n {
+                        i += 1
+                    }
+                } else {
+                    let params = Vec.with_capacity<i32>(8)
+                    let cur: i32 = 0
+                    let have: bool = false
+                    while i < n {
+                        let d = data[i]
+                        if d >= 48u8 && d <= 57u8 {
+                            cur = cur * 10 + (d.to_i32() - 48)
+                            have = true
+                            i += 1
+                        } else if d == 59u8 {
+                            params.push(cur)
+                            cur = 0
+                            have = true
+                            i += 1
+                        } else {
+                            break
+                        }
+                    }
+                    if have {
+                        params.push(cur)
+                    }
+                    if i < n {
+                        let fin = data[i]
+                        i += 1
+                        if fin == 109u8 {
+                            if params.is_empty() {
+                                params.push(0)
+                            }
+                            vt_sgr(mut s, params)
+                        } else if fin == 72u8 {
+                            if params.len() >= 2 {
+                                s.row = params[0] - 1
+                                s.col = params[1] - 1
+                            } else if params.len() == 1 {
+                                s.row = params[0] - 1
+                                s.col = 0
+                            } else {
+                                s.row = 0
+                                s.col = 0
+                            }
+                        } else if fin == 75u8 {
+                            vt_clear_row(mut s)
+                        }
+                    }
+                }
+            } else {
+                i += 1
+            }
+        } else if b == 13u8 {
+            s.col = 0
+            i += 1
+        } else if b == 10u8 {
+            s.row += 1
+            i += 1
+        } else if b < 128u8 {
+            vt_write(mut s, b.to_u32())
+            i += 1
+        } else if (b & 0xE0u8) == 0xC0u8 && i + 1 < n {
+            let cp: u32 = ((b & 0x1Fu8).to_u32() << 6) | (data[i + 1] & 0x3Fu8).to_u32()
+            vt_write(mut s, cp)
+            i += 2
+        } else if (b & 0xF0u8) == 0xE0u8 && i + 2 < n {
+            let cp: u32 = ((b & 0x0Fu8).to_u32() << 12)
+                | ((data[i + 1] & 0x3Fu8).to_u32() << 6)
+                | (data[i + 2] & 0x3Fu8).to_u32()
+            vt_write(mut s, cp)
+            i += 3
+        } else if (b & 0xF8u8) == 0xF0u8 && i + 3 < n {
+            let cp: u32 = ((b & 0x07u8).to_u32() << 18)
+                | ((data[i + 1] & 0x3Fu8).to_u32() << 12)
+                | ((data[i + 2] & 0x3Fu8).to_u32() << 6)
+                | (data[i + 3] & 0x3Fu8).to_u32()
+            vt_write(mut s, cp)
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn vt_same(a: VtScreen, b: VtScreen) -> bool {
+    if a.w != b.w || a.h != b.h {
+        return false
+    }
+    if a.cells.len() != b.cells.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.cells.len() {
+        if a.cells[i] != b.cells[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "renderer first frame matches full and identical second frame is zero bytes" {
+    let view = sample_view()
+    let r = Renderer.new()
+    let f1 = r.render(view, 120, 40)
+    let full = render_layout5(view, 120, 40)
+    assert f1.len() == full.len()
+    assert f1.to_str()? == full.to_str()?
+    assert !f1.is_empty()
+    assert f1.to_str()?.starts_with("\x1b[?2026h\x1b[H\x1b[0m")
+    let f2 = r.render(view, 120, 40)
+    assert f2.len() == 0
+    assert f2.is_empty()
+    // A third identical frame (after the front/back swap cycle) is still zero bytes.
+    assert r.render(view, 120, 40).len() == 0
+    assert r.front.width == 120 && r.front.height == 40
+    assert r.back.width == 120 && r.back.height == 40
+}
+
+test "renderer single cell metric change emits tiny diff matching full frame" {
+    let base = sample_view()
+    let r = Renderer.new()
+    let f1 = r.render(base, 120, 40)
+    let full1 = render_layout5(base, 120, 40)
+    assert f1.len() == full1.len()
+    // Changing GPU 25% -> 26% changes exactly one label cell ("25%" -> "26%");
+    // 25*45/100 and 26*45/100 both truncate to the same 11-cell bar width.
+    let v2 = hemotop.model.Layout5View { gpu_pct: 26, ..base }
+    let diff = r.render(v2, 120, 40)
+    let full2 = render_layout5(v2, 120, 40)
+    assert diff.len() > 0
+    assert diff.len() < 200
+    assert full2.len() > 4000
+    assert diff.len() * 20 < full2.len()
+    // Applying frame 1 then the diff to a virtual terminal matches full frame 2 cell-for-cell.
+    let vt = vt_screen(120, 40)
+    vt_apply(mut vt, f1.view_of())
+    vt_apply(mut vt, diff.view_of())
+    let vt_full = vt_screen(120, 40)
+    vt_apply(mut vt_full, full2.view_of())
+    assert vt_same(vt, vt_full)
+    // The changed label cell has default background: diff emits no background fill SGR.
+    let ds = diff.to_str()?
+    assert !ds.contains("\x1b[40m") && !ds.contains("\x1b[42m") && !ds.contains("\x1b[48;")
+    assert ds.starts_with("\x1b[?2026h") && ds.ends_with("\x1b[?2026l")
+    // Re-rendering the same second view emits zero bytes again.
+    assert r.render(v2, 120, 40).len() == 0
+}
+
+test "renderer multi metric update diff matches full frame via virtual terminal" {
+    let base = sample_view()
+    let r = Renderer.new()
+    let f1 = r.render(base, 120, 40)
+    let v2 = hemotop.model.Layout5View {
+        cpu_pct: 81,
+        gpu_pct: 64,
+        mem_pct: 12,
+        ane_pct: 99,
+        ane_title: "ANE Usage: 99.00% @ 3.21 W",
+        power_lines: [
+            "CPU: 9.99 W | GPU: 2.00 W",
+            "ANE: 3.21 W | DRAM: 1.20 W",
+            "System: 0.70 W",
+            "Total: 15.90 W",
+            "Thermals: Fair",
+            "Uptime: 2h03m04s",
+        ],
+        proc_rows: sample_rows(6, 30),
+        proc_top_row: 6,
+        ..base
+    }
+    let diff = r.render(v2, 120, 40)
+    let full2 = render_layout5(v2, 120, 40)
+    assert diff.len() > 0
+    assert diff.len() < full2.len()
+    // Applying full frame 1 then the diff must reproduce full frame 2 exactly.
+    let vt = vt_screen(120, 40)
+    vt_apply(mut vt, f1.view_of())
+    vt_apply(mut vt, diff.view_of())
+    let vt_full = vt_screen(120, 40)
+    vt_apply(mut vt_full, full2.view_of())
+    assert vt_same(vt, vt_full)
+}
+
+test "renderer diff after wide and control names matches full frame via virtual terminal" {
+    let zw = std.text.from_scalar(0x0301u32)
+    let c1 = std.text.from_scalar(0x9bu32)
+    let sv = sample_view()
+    let base = hemotop.model.Layout5View {
+        net_disk_lines: ["数据\x1b[31m vol\x07", "I/O: 数", "Mac HD ${c1}ok"],
+        ane_label: "数${zw}据",
+        ane_pct: 50,
+        proc_count: 2,
+        proc_rows: [
+            hemotop.model.ProcRowView { text: "1 数e${zw}x\x1b[31m cmd", is_current_user: true, is_selected: true },
+            hemotop.model.ProcRowView { text: "2 数据😀 cmd", is_current_user: false, is_selected: false },
+        ],
+        ..sv
+    }
+    let r = Renderer.new()
+    let f1 = r.render(base, 120, 40)
+    assert f1.to_str()?.starts_with("\x1b[?2026h\x1b[H\x1b[0m")
+    // Change cells immediately after the wide/control text in both the network line and a row.
+    let sv2 = sample_view()
+    let v2 = hemotop.model.Layout5View {
+        net_disk_lines: ["数据\x1b[31m vo2\x07", "I/O: 数", "Mac HD ${c1}ok"],
+        ane_label: "数${zw}据",
+        ane_pct: 50,
+        proc_count: 2,
+        proc_rows: [
+            hemotop.model.ProcRowView { text: "1 数e${zw}y\x1b[31m cmd", is_current_user: true, is_selected: true },
+            hemotop.model.ProcRowView { text: "2 数据😀 cmd", is_current_user: false, is_selected: false },
+        ],
+        ..sv2
+    }
+    let diff = r.render(v2, 120, 40)
+    let full2 = render_layout5(v2, 120, 40)
+    assert diff.len() > 0 && diff.len() < full2.len()
+    let vt = vt_screen(120, 40)
+    vt_apply(mut vt, f1.view_of())
+    vt_apply(mut vt, diff.view_of())
+    let vt_full = vt_screen(120, 40)
+    vt_apply(mut vt_full, full2.view_of())
+    assert vt_same(vt, vt_full)
+    // The diff only addresses safe single-column cells and never injects raw controls.
+    let ds = diff.to_str()?
+    assert !ds.contains("\x1b[31m") && !ds.contains("\x07") && !ds.contains(c1)
+    assert_frame_safe(ds)
+}
+
+test "renderer resize triggers full repaint cleanly" {
+    let view = sample_view()
+    let r = Renderer.new()
+    let a = r.render(view, 80, 24)
+    let full80 = render_layout5(view, 80, 24)
+    assert a.len() == full80.len()
+    assert a.to_str()? == full80.to_str()?
+    assert r.render(view, 80, 24).len() == 0
+    // Resize -> full repaint identical to a fresh render at the new size.
+    let b = r.render(view, 120, 40)
+    let full120 = render_layout5(view, 120, 40)
+    assert b.len() == full120.len()
+    assert b.to_str()? == full120.to_str()?
+    assert r.render(view, 120, 40).len() == 0
+    // Resize back -> full repaint again, buffers resized to match.
+    let c = r.render(view, 80, 24)
+    assert c.to_str()? == full80.to_str()?
+    assert r.front.width == 80 && r.front.height == 24
+    assert r.back.width == 80 && r.back.height == 24
+    // And the next same-size frame is a zero-byte diff.
+    assert r.render(view, 80, 24).len() == 0
+}
+
+test "renderer degenerate sizes always emit full frames" {
+    let view = short_view()
+    let r = Renderer.new()
+    let full2 = render_layout5(view, 2, 2)
+    let tiny = r.render(view, 2, 2)
+    assert tiny.len() == full2.len()
+    assert tiny.to_str()? == full2.to_str()?
+    // Degenerate (<= 2 cols or rows) always repaints in full, even when unchanged.
+    let tiny2 = r.render(view, 2, 2)
+    assert tiny2.len() == full2.len() && tiny2.len() > 0
+    let zero = r.render(view, 0, 0).to_str()?
+    assert zero == "\x1b[?2026h\x1b[H\x1b[0m\x1b[?2026l"
+    assert r.render(view, 0, 0).to_str()? == "\x1b[?2026h\x1b[H\x1b[0m\x1b[?2026l"
+    let neg = r.render(view, -5, -3).to_str()?
+    assert neg == "\x1b[?2026h\x1b[H\x1b[0m\x1b[?2026l"
+}

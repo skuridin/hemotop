@@ -1,0 +1,165 @@
+namespace hemotop.model
+
+/// Fixed read-only static hardware & session info queried once at startup.
+pub struct StaticInfo {
+    pub model_name: str
+    pub total_cores: i32
+    pub e_cores: i32
+    pub p_cores: i32
+    pub s_cores: i32
+    pub gpu_cores: i32
+    pub total_mem_bytes: u64
+    pub current_user: str
+}
+
+/// One 1-second Apple Silicon SoC sample (IOReport + CLPC + PMP + SMC + HID + notify).
+pub struct SocSample {
+    pub ioreport_available: bool = true
+    pub e_freq_mhz: i32 = 0
+    pub p_freq_mhz: i32 = 0
+    pub s_freq_mhz: i32 = 0
+    pub gpu_active_pct: f64 = 0.0
+    pub gpu_freq_mhz: i32 = 0
+    pub cpu_w: f64 = 0.0
+    pub gpu_w: f64 = 0.0
+    pub gpu_sram_w: f64 = 0.0
+    pub ane_w: f64 = 0.0
+    pub dram_w: f64 = 0.0
+    pub system_w: f64 = 0.0
+    pub dram_bw_gb_s: f64 = 0.0
+    pub ane_bw_gb_s: f64 = 0.0
+    pub ane_active_pct: f64 = 0.0
+    pub ane_powered: bool = false
+    pub ane_exclave: bool = false
+    pub cpu_temp_c: f64 = 0.0
+    pub gpu_temp_c: f64 = 0.0
+    pub thermal_level: i32 = 0
+    pub fan_count: i32 = 0
+    pub fan0_rpm: i32 = 0
+    pub fan0_readable: bool = false
+    pub fan1_rpm: i32 = 0
+    pub fan1_readable: bool = false
+    pub has_battery: bool = false
+    pub battery_pct: i32 = 0
+    pub battery_charging: bool = false
+    pub on_ac_power: bool = false
+    pub battery_power_w: f64 = 0.0
+    pub adapter_watts: i32 = 0
+    pub power_source: str = ""
+    pub dead_energy_counters: bool = false
+}
+
+/// Memory, swap, and uptime sample.
+@derive(Copy)
+pub struct MemSample {
+    pub total_bytes: u64 = 0
+    pub used_bytes: u64 = 0
+    pub swap_total_bytes: u64 = 0
+    pub swap_used_bytes: u64 = 0
+    pub uptime_sec: u64 = 0
+}
+
+/// One mounted disk volume (max 3 displayed).
+pub struct VolumeInfo {
+    pub name: str
+    pub total_bytes: u64
+    pub used_bytes: u64
+    pub avail_bytes: u64
+}
+
+/// Network, disk I/O, link speed, and mounted volumes. Negative rates mean unavailable.
+pub struct NetDiskSample {
+    pub net_in_bps: f64
+    pub net_out_bps: f64
+    pub disk_read_kbs: f64
+    pub disk_write_kbs: f64
+    pub eth_speed_mbps: i32
+    pub volumes: Vec<VolumeInfo>
+}
+
+/// One sampled process entry (strictly read-only).
+pub struct ProcEntry {
+    pub usage_available: bool = true
+    pub cpu_rate_available: bool = true
+    pub pid: i32
+    pub user: str
+    pub mem_kib: u64
+    pub cpu_pct: f64
+    pub gpu_ms_per_s: f64
+    pub cpu_time_sec: f64
+    pub command: str
+}
+
+/// Terminal input/signal event returned by the tty poller.
+@derive(Copy, Eq)
+pub enum TtyEvent {
+    None
+    Quit
+    Resize
+    Up
+    Down
+    Left
+    Right
+    Home
+    End
+    PageUp
+    PageDown
+    Enter
+    Space
+    Backspace
+    Escape
+    Char { ch: u8 }
+}
+
+/// Formatted column header segment for the sticky process list header.
+pub struct HeaderCol {
+    pub text: str
+}
+
+/// Formatted process row for the TUI process list widget.
+pub struct ProcRowView {
+    pub text: str
+    pub is_current_user: bool
+    pub is_selected: bool
+}
+
+/// Complete view model rendered onto Layout #5 (`vertical`) each frame.
+pub struct Layout5View {
+    pub main_title_left: str
+    pub main_title_right: str
+    pub main_bottom_center: str
+
+    pub cpu_label: str = ""
+    pub cpu_title: str
+    pub cpu_pct: i32
+
+    pub gpu_label: str = ""
+    pub gpu_title: str
+    pub gpu_pct: i32
+
+    pub ane_title: str
+    pub ane_pct: i32
+    pub ane_label: str
+
+    pub mem_label: str = ""
+    pub mem_title: str
+    pub mem_pct: i32
+
+    pub net_disk_lines: Vec<str>
+    pub model_lines: Vec<str>
+    pub power_lines: Vec<str>
+
+    pub spark_group_title: str
+    pub spark_inner_title: str
+    pub spark_values: Vec<f64>
+    pub spark_max_val: f64
+
+    pub proc_title: str
+    pub proc_title_bold: bool
+    pub proc_empty_message: str = ""
+    pub proc_header_cols: Vec<HeaderCol>
+    /// Visible rows only: `proc_rows[0]` is row `proc_top_row` (1-based) of `proc_count`.
+    pub proc_rows: Vec<ProcRowView>
+    pub proc_top_row: i32
+    pub proc_count: i32
+}

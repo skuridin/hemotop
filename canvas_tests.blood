@@ -1,0 +1,531 @@
+/// Unit tests for `hemotop.canvas`: grid writes, glyph sanitization, ANSI frames and diffs.
+namespace hemotop.canvas
+
+/// Test helper: decode a cell's scalar glyph.
+priv fn glyph_str(cell: Cell) -> str {
+    std.text.from_scalar(cell.glyph)
+}
+
+test "canvas blank grid defaults" {
+    let c = Canvas.new(4, 3)
+    assert c.width == 4 && c.height == 3
+    assert c.in_bounds(3, 2)
+    assert !c.in_bounds(4, 2) && !c.in_bounds(-1, 0) && !c.in_bounds(0, 3)
+    for y: i32 in 0..3 {
+        for x: i32 in 0..4 {
+            let cell = c.cell_at(x, y)
+            assert glyph_str(cell) == " "
+            assert cell.fg == .Default && cell.bg == .Default && !cell.bold
+        }
+    }
+    let oob = c.cell_at(9, 9)
+    assert glyph_str(oob) == " " && oob.fg == .Default && oob.bg == .Default
+}
+
+test "canvas zero and negative sizes are empty" {
+    let z = Canvas.new(0, 5)
+    assert z.width == 0 && z.height == 5
+    assert !z.in_bounds(0, 0)
+    let n = Canvas.new(-3, -2)
+    assert n.width == 0 && n.height == 0
+    let s = render_ansi(n).to_str()?
+    assert s == "\x1b[?2026h\x1b[H\x1b[0m\x1b[?2026l"
+    let s2 = render_ansi(z).to_str()?
+    assert s2 == "\x1b[?2026h\x1b[H\x1b[0m\r\n\r\n\r\n\r\n\x1b[?2026l"
+}
+
+test "canvas set cell clips out of bounds" {
+    let c = Canvas.new(3, 2)
+    c.set_cell(1, 0, "X", .Dim, .Default, false)
+    c.set_cell(-1, 0, "a", .Default, .Default, true)
+    c.set_cell(3, 0, "b", .Default, .Default, true)
+    c.set_cell(0, -1, "c", .Default, .Default, true)
+    c.set_cell(0, 2, "d", .Default, .Default, true)
+    assert glyph_str(c.cell_at(1, 0)) == "X" && c.cell_at(1, 0).fg == .Dim
+    assert glyph_str(c.cell_at(0, 0)) == " "
+    assert glyph_str(c.cell_at(2, 0)) == " "
+    assert glyph_str(c.cell_at(0, 1)) == " "
+}
+
+test "canvas put str advances per scalar and clips" {
+    let c = Canvas.new(12, 2)
+    c.put_str(0, 0, "•°↑↓█▁▲▼╭╮╰╯┌┐└┘─│", .Dim, .Default, false)
+    assert glyph_str(c.cell_at(0, 0)) == "•"
+    assert glyph_str(c.cell_at(0, 0)).len() == 3
+    assert glyph_str(c.cell_at(1, 0)) == "°"
+    assert glyph_str(c.cell_at(2, 0)) == "↑"
+    assert glyph_str(c.cell_at(3, 0)) == "↓"
+    assert glyph_str(c.cell_at(4, 0)) == "█"
+    assert glyph_str(c.cell_at(5, 0)) == "▁"
+    assert glyph_str(c.cell_at(6, 0)) == "▲"
+    assert glyph_str(c.cell_at(7, 0)) == "▼"
+    assert glyph_str(c.cell_at(8, 0)) == "╭"
+    assert glyph_str(c.cell_at(9, 0)) == "╮"
+    assert glyph_str(c.cell_at(10, 0)) == "╰"
+    assert glyph_str(c.cell_at(11, 0)) == "╯"
+    assert c.cell_at(0, 0).fg == .Dim
+    assert glyph_str(c.cell_at(0, 1)) == " "
+    c.put_str(-2, 0, "abcdef", .Dim, .Default, false)
+    assert glyph_str(c.cell_at(0, 0)) == "c"
+    assert glyph_str(c.cell_at(1, 0)) == "d"
+    assert glyph_str(c.cell_at(2, 0)) == "e"
+    assert glyph_str(c.cell_at(3, 0)) == "f"
+    assert glyph_str(c.cell_at(4, 0)) == "█"
+    c.put_str(0, 5, "ignored", .Default, .Default, true)
+    c.put_str(12, 0, "ignored", .Default, .Default, true)
+    assert glyph_str(c.cell_at(0, 1)) == " "
+}
+
+test "canvas put str clipped respects span" {
+    let c = Canvas.new(10, 1)
+    c.put_str_clipped(2, 0, "abcdefgh", 4, 7, .Dim, .Default, false)
+    assert glyph_str(c.cell_at(3, 0)) == " "
+    assert glyph_str(c.cell_at(4, 0)) == "c"
+    assert glyph_str(c.cell_at(5, 0)) == "d"
+    assert glyph_str(c.cell_at(6, 0)) == "e"
+    assert glyph_str(c.cell_at(7, 0)) == " "
+    assert glyph_str(c.cell_at(2, 0)) == " "
+}
+
+test "canvas fill row fills only in bounds" {
+    let c = Canvas.new(6, 2)
+    c.fill_row(1, 1, 3, .Default, .Reverse, false)
+    assert c.cell_at(0, 1).bg == .Default
+    assert c.cell_at(1, 1).bg == .Reverse
+    assert c.cell_at(2, 1).bg == .Reverse
+    assert c.cell_at(3, 1).bg == .Reverse
+    assert c.cell_at(4, 1).bg == .Default
+    c.fill_row(-2, 0, 4, .Default, .Reverse, false)
+    assert c.cell_at(0, 0).bg == .Reverse && c.cell_at(1, 0).bg == .Reverse
+    assert c.cell_at(2, 0).bg == .Default
+    c.fill_row(4, 1, 10, .Default, .Reverse, false)
+    assert c.cell_at(4, 1).bg == .Reverse && c.cell_at(5, 1).bg == .Reverse
+    c.fill_row(0, 0, 0, .Default, .Reverse, false)
+    c.fill_row(0, 9, 3, .Default, .Reverse, false)
+    assert c.cell_at(0, 1).bg == .Default
+    assert c.cell_at(1, 1).bg == .Reverse
+    assert c.cell_at(3, 1).bg == .Reverse
+    assert c.cell_at(4, 1).bg == .Reverse
+    assert c.cell_at(5, 1).bg == .Reverse
+}
+
+test "canvas ansi blank grid uses no colors" {
+    let c = Canvas.new(3, 2)
+    let s = render_ansi(c).to_str()?
+    assert s == "\x1b[?2026h\x1b[H\x1b[0m   \r\n   \x1b[?2026l"
+    // The only reset is the leading inherited-SGR clear; no colors and no background fills.
+    assert std.text.count(s, "\x1b[0m") == 1
+    assert s.starts_with("\x1b[?2026h\x1b[H\x1b[0m")
+    assert !s.contains("\x1b[2m") && !s.contains("\x1b[7m")
+    assert !s.contains("\x1b[40m") && !s.contains("\x1b[48")
+    // Erasing after a full-width row would remove its last column.
+    assert !s.contains("\x1b[K")
+    assert std.text.count(s, "\r\n") == 1
+    assert s.ends_with("   \x1b[?2026l")
+}
+
+test "canvas ansi exact two by two snapshot" {
+    let c = Canvas.new(2, 2)
+    c.set_cell(0, 0, "A", .Dim, .Default, false)
+    c.set_cell(1, 0, "B", .Default, .Reverse, false)
+    c.set_cell(0, 1, "C", .Default, .Default, false)
+    c.set_cell(1, 1, "D", .Default, .Default, true)
+    let s = render_ansi(c).to_str()?
+    assert s == "\x1b[?2026h\x1b[H\x1b[0m\x1b[2mA\x1b[0m\x1b[7mB\r\n\x1b[0mC\x1b[1mD\x1b[0m\x1b[?2026l"
+}
+
+test "canvas ansi minimal dim and bold transitions" {
+    let c = Canvas.new(3, 1)
+    c.set_cell(0, 0, "A", .Dim, .Default, false)
+    c.set_cell(1, 0, "B", .Dim, .Default, false)
+    c.set_cell(2, 0, "C", .Dim, .Default, false)
+    let s = render_ansi(c).to_str()?
+    assert s == "\x1b[?2026h\x1b[H\x1b[0m\x1b[2mABC\x1b[0m\x1b[?2026l"
+    assert std.text.count(s, "\x1b[2m") == 1
+    // Leading inherited-SGR reset plus the frame-end reset.
+    assert std.text.count(s, "\x1b[0m") == 2
+    assert !s.contains("\x1b[7m")
+
+    let bg = Canvas.new(3, 1)
+    bg.set_cell(0, 0, "A", .Dim, .Default, false)
+    bg.set_cell(1, 0, "B", .Dim, .Reverse, false)
+    bg.set_cell(2, 0, "C", .Dim, .Default, false)
+    let s2 = render_ansi(bg).to_str()?
+    assert s2 == "\x1b[?2026h\x1b[H\x1b[0m\x1b[2mA\x1b[7mB\x1b[0m\x1b[2mC\x1b[0m\x1b[?2026l"
+
+    let b = Canvas.new(2, 1)
+    b.set_cell(0, 0, "A", .Dim, .Default, true)
+    b.set_cell(1, 0, "B", .Dim, .Default, false)
+    let s3 = render_ansi(b).to_str()?
+    assert s3 == "\x1b[?2026h\x1b[H\x1b[0m\x1b[1m\x1b[2mA\x1b[0m\x1b[2mB\x1b[0m\x1b[?2026l"
+
+    let b0 = Canvas.new(2, 1)
+    b0.set_cell(0, 0, "A", .Default, .Default, true)
+    b0.set_cell(1, 0, "B", .Default, .Default, false)
+    let s4 = render_ansi(b0).to_str()?
+    assert s4 == "\x1b[?2026h\x1b[H\x1b[0m\x1b[1mA\x1b[0mB\x1b[?2026l"
+}
+
+test "canvas ansi dim and reverse video" {
+    let c1 = Canvas.new(1, 1)
+    c1.set_cell(0, 0, "X", .Dim, .Default, false)
+    assert render_ansi(c1).to_str()? == "\x1b[?2026h\x1b[H\x1b[0m\x1b[2mX\x1b[0m\x1b[?2026l"
+
+    let c2 = Canvas.new(1, 1)
+    c2.set_cell(0, 0, "X", .Default, .Reverse, false)
+    assert render_ansi(c2).to_str()? == "\x1b[?2026h\x1b[H\x1b[0m\x1b[7mX\x1b[0m\x1b[?2026l"
+
+}
+
+test "canvas ansi rows are separated by crlf without erasing" {
+    let c = Canvas.new(2, 2)
+    c.put_str(0, 0, "ab", .Dim, .Default, false)
+    let s = render_ansi(c).to_str()?
+    assert s == "\x1b[?2026h\x1b[H\x1b[0m\x1b[2mab\r\n\x1b[0m  \x1b[?2026l"
+    assert s.starts_with("\x1b[?2026h\x1b[H\x1b[0m")
+    assert !s.contains("\x1b[K")
+    assert std.text.count(s, "\r\n") == 1
+}
+
+test "canvas full frame starts with inherited sgr reset without background fills" {
+    let c = Canvas.new(4, 1)
+    c.put_str(0, 0, "ok", .Dim, .Default, false)
+    let s = render_ansi(c).to_str()?
+    assert s == "\x1b[?2026h\x1b[H\x1b[0m\x1b[2mok\x1b[0m  \x1b[?2026l"
+    assert !s.contains("\x1b[40m") && !s.contains("\x1b[42m") && !s.contains("\x1b[48;")
+}
+
+test "canvas cell is compact copy eight bytes" {
+    assert std.mem.size_of<Cell>() == 8
+    let a = Cell { glyph: 0x2500u32, fg: .Dim, bg: .Default, bold: true }
+    let b = a
+    assert a == b
+    assert glyph_str(a) == "─"
+    assert a.glyph == 0x2500u32 && a.fg == .Dim && a.bg == .Default && a.bold
+    let oob = Canvas.new(1, 1).cell_at(9, 9)
+    assert oob.glyph == 32u32 && oob.fg == .Default && oob.bg == .Default && !oob.bold
+}
+
+test "canvas clear resets in place without reallocating" {
+    let c = Canvas.new(5, 3)
+    let cap_before = c.cells.cap()
+    c.put_str(0, 0, "hello", .Dim, .Default, true)
+    c.set_cell(4, 2, "X", .Default, .Reverse, true)
+    c.set_cell_cp(3, 1, 0x2588u32, .Dim, .Reverse, false)
+    c.clear()
+    assert c.width == 5 && c.height == 3
+    assert c.cells.len() == 15
+    assert c.cells.cap() == cap_before
+    for y: i32 in 0..3 {
+        for x: i32 in 0..5 {
+            let cell = c.cell_at(x, y)
+            assert cell.glyph == 32u32
+            assert cell.fg == .Default && cell.bg == .Default && !cell.bold
+        }
+    }
+    // The cleared buffer is still fully usable.
+    c.put_str(1, 1, "ok", .Dim, .Default, false)
+    assert glyph_str(c.cell_at(1, 1)) == "o" && glyph_str(c.cell_at(2, 1)) == "k"
+    assert c.cell_at(1, 1).fg == .Dim
+}
+
+test "canvas sanitize glyph maps controls to space" {
+    for cp: u32 in 0..0x20 {
+        assert sanitize_glyph(cp) == 0x20u32
+    }
+    assert sanitize_glyph(0x7fu32) == 0x20u32
+    for cp: u32 in 0x80..0xa0 {
+        assert sanitize_glyph(cp) == 0x20u32
+    }
+    // Printable glyphs, box drawing, arrows, bullet, degree and Latin/European letters pass through.
+    for cp in [0x20u32, 0x41, 0x7e, 0xa0, 0xb0, 0xdf, 0xe9, 0x20ac, 0x2022, 0x2191, 0x25b2, 0x2500, 0x2588, 0x10300] {
+        assert sanitize_glyph(cp) == cp
+    }
+}
+
+test "canvas set cell cp normalizes controls zero width wide and invalid scalars" {
+    let c = Canvas.new(10, 1)
+    c.set_cell_cp(0, 0, 0x1bu32, .Dim, .Default, false)
+    c.set_cell_cp(1, 0, 0x07u32, .Dim, .Default, false)
+    c.set_cell_cp(2, 0, 0x7fu32, .Dim, .Default, false)
+    c.set_cell_cp(3, 0, 0x9bu32, .Dim, .Default, false)
+    c.set_cell_cp(4, 0, 0x0301u32, .Dim, .Default, false)
+    c.set_cell_cp(5, 0, 0x6570u32, .Dim, .Default, false)  // 数 (wide)
+    c.set_cell_cp(6, 0, 0x1f600u32, .Dim, .Default, false) // 😀 (wide emoji)
+    c.set_cell_cp(7, 0, 0xd800u32, .Dim, .Default, false)  // surrogate
+    c.set_cell_cp(8, 0, 0x110000u32, .Dim, .Default, false) // out of Unicode range
+    c.set_cell(9, 0, "•", .Dim, .Default, false)
+    for x: i32 in 0..4 {
+        assert c.cell_at(x, 0).glyph == 32u32
+    }
+    assert c.cell_at(4, 0).glyph == 32u32
+    assert c.cell_at(5, 0).glyph == 0x3fu32
+    assert c.cell_at(6, 0).glyph == 0x3fu32
+    assert c.cell_at(7, 0).glyph == 0x3fu32
+    assert c.cell_at(8, 0).glyph == 0x3fu32
+    assert glyph_str(c.cell_at(9, 0)) == "•"
+    // Direct writes to a combining mark become a space, never a zero-width glyph.
+    c.set_cell(0, 0, std.text.from_scalar(0x0301u32), .Dim, .Default, false)
+    assert c.cell_at(0, 0).glyph == 0x20u32
+    // Empty glyph string behaves like a space glyph with the requested style.
+    c.set_cell(9, 0, "", .Default, .Reverse, true)
+    assert c.cell_at(9, 0).glyph == 0x20u32 && c.cell_at(9, 0).fg == .Default && c.cell_at(9, 0).bg == .Reverse
+}
+
+test "canvas control chars in process and volume names never emit raw controls" {
+    let c1 = std.text.from_scalar(0x9bu32)
+    let name = "vol\x1b[31mX\x07\r\n\x7f${c1}Z"
+    let c = Canvas.new(18, 1)
+    c.put_str(1, 0, name, .Default, .Default, false)
+    let s = render_ansi(c).to_str()?
+    // Every control scalar (ESC, BEL, CR, LF, DEL, C1) became a plain space; no SGR injection.
+    assert s == "\x1b[?2026h\x1b[H\x1b[0m vol [31mX     Z  \x1b[?2026l"
+    assert !s.contains("\x1b[31m") && !s.contains("\x07") && !s.contains("\r") && !s.contains("\n")
+    assert !s.contains("\x7f") && !s.contains(c1)
+    // A single-row frame contains no raw byte below 0x20 except the ESC starting our own
+    // frame sequences, and never DEL.
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 27u8 {
+            assert b >= 0x20u8 && b != 0x7fu8
+        }
+    }
+    // Clipped writes sanitize identically and skip zero-width marks.
+    let d = Canvas.new(10, 1)
+    let zw = std.text.from_scalar(0x0301u32)
+    d.put_str_clipped(1, 0, "a${zw}b\x1b[31m${c1}c\x07d", 2, 8, .Dim, .Default, false)
+    // Effective columns: a b(2) ESC(3) [(4) 3(5) 1(6) m(7) c1(8) c(9) BEL(10) d(11);
+    // clipped span [2, 8) keeps cols 2..7: "b", space (ESC), "[", "3", "1", "m".
+    assert glyph_str(d.cell_at(2, 0)) == "b"
+    assert d.cell_at(3, 0).glyph == 32u32
+    assert glyph_str(d.cell_at(4, 0)) == "["
+    assert glyph_str(d.cell_at(5, 0)) == "3"
+    assert glyph_str(d.cell_at(6, 0)) == "1"
+    assert glyph_str(d.cell_at(7, 0)) == "m"
+    assert d.cell_at(1, 0).glyph == 32u32 && d.cell_at(8, 0).glyph == 32u32
+    for x: i32 in 0..10 {
+        let g = d.cell_at(x, 0).glyph
+        assert g >= 0x20u32 && g != 0x7fu32 && !(g >= 0x80u32 && g <= 0x9fu32)
+    }
+}
+
+test "canvas put str skips zero width combining marks" {
+    let c = Canvas.new(12, 1)
+    let text = "A"
+    for cp in [0x0300u32, 0x0301, 0x036f, 0x200b, 0x200d, 0x200f, 0xfe00, 0xfe0f, 0xfeff] {
+        std.text.push(mut text, std.text.from_scalar(cp))
+    }
+    std.text.push(mut text, "B")
+    c.put_str(0, 0, text, .Dim, .Default, false)
+    assert glyph_str(c.cell_at(0, 0)) == "A"
+    assert glyph_str(c.cell_at(1, 0)) == "B"
+    assert c.cell_at(1, 0).fg == .Dim
+    assert c.cell_at(2, 0).glyph == 32u32 && c.cell_at(2, 0).fg == .Default
+    // Clipped path skips the marks too, so columns after them stay aligned.
+    let cl = Canvas.new(6, 1)
+    let zw = std.text.from_scalar(0x0301u32)
+    cl.put_str_clipped(-1, 0, "e${zw}x", 0, 2, .Dim, .Default, false)
+    assert glyph_str(cl.cell_at(0, 0)) == "x"
+    assert cl.cell_at(1, 0).glyph == 32u32
+    assert draw_cols(text) == 2
+}
+
+test "canvas put str replaces wide glyphs and preserves narrow symbols" {
+    let c = Canvas.new(12, 1)
+    // CJK + emoji are replaced by '?' so each cell stays exactly one column.
+    c.put_str(0, 0, "A数据😀B", .Dim, .Default, false)
+    assert glyph_str(c.cell_at(0, 0)) == "A"
+    assert glyph_str(c.cell_at(1, 0)) == "?"
+    assert glyph_str(c.cell_at(2, 0)) == "?"
+    assert glyph_str(c.cell_at(3, 0)) == "?"
+    assert glyph_str(c.cell_at(4, 0)) == "B"
+    assert c.cell_at(5, 0).glyph == 32u32
+    // Fullwidth / Hangul / CJK compatibility ranges are wide as well.
+    c.put_str(0, 0, "Ａ한ㄱ", .Dim, .Default, false)
+    assert glyph_str(c.cell_at(0, 0)) == "?"
+    assert glyph_str(c.cell_at(1, 0)) == "?"
+    assert glyph_str(c.cell_at(2, 0)) == "?"
+    // Box drawing, arrows, bullet, degree and Latin/European letters stay untouched.
+    let keep = "éñüßÅØÆ°•↑↓←→▲▼╭╮╰╯┌┐└┘─│█▁"
+    let k = Canvas.new(30, 1)
+    k.put_str(0, 0, keep, .Dim, .Default, false)
+    let check: u32 = 0
+    for ch: u32 in keep.chars() {
+        assert k.cell_at(check.to_i32(), 0).glyph == ch
+        check += 1
+    }
+    assert draw_cols(keep) == check.to_i64()
+    // Narrow symbols outside the explicit allowlist are placeholders too.
+    let u = Canvas.new(4, 1)
+    u.put_str(0, 0, "€ß", .Dim, .Default, false)
+    assert glyph_str(u.cell_at(0, 0)) == "?"
+    assert glyph_str(u.cell_at(1, 0)) == "ß"
+}
+
+test "canvas wide and combining glyphs do not drift diff cursor" {
+    // "数据X" stores as three one-column cells "??X"; a diff from blank addresses column 1 once.
+    let blank = Canvas.new(5, 1)
+    let cur = Canvas.new(5, 1)
+    cur.put_str(0, 0, "数据X", .Dim, .Default, false)
+    let d = render_ansi_diff(blank, cur).to_str()?
+    assert d == "\x1b[?2026h\x1b[1;1H\x1b[2m??X\x1b[0m\x1b[?2026l"
+    // Changing only the cell after the wide glyph moves the cursor to column 3 (1-based).
+    let prev2 = Canvas.new(5, 1)
+    let cur2 = Canvas.new(5, 1)
+    prev2.put_str(0, 0, "数据Y", .Dim, .Default, false)
+    cur2.put_str(0, 0, "数据X", .Dim, .Default, false)
+    let d2 = render_ansi_diff(prev2, cur2).to_str()?
+    assert d2 == "\x1b[?2026h\x1b[1;3H\x1b[2mX\x1b[0m\x1b[?2026l"
+    // Combining mark is skipped, so "e◌́y" -> "e◌́x" changes column 2 only.
+    let zw = std.text.from_scalar(0x0301u32)
+    let prev3 = Canvas.new(3, 1)
+    let cur3 = Canvas.new(3, 1)
+    prev3.put_str(0, 0, "e${zw}y", .Dim, .Default, false)
+    cur3.put_str(0, 0, "e${zw}x", .Dim, .Default, false)
+    assert render_ansi_diff(prev3, cur3).to_str()? == "\x1b[?2026h\x1b[1;2H\x1b[2mx\x1b[0m\x1b[?2026l"
+}
+
+test "canvas push utf8 encodes allowlisted scalars and sanitizes unsafe scalars" {
+    let b = std.bytes.Bytes.with_capacity(12)
+    push_utf8(mut b, 0x24u32)     // U+0024, 1 byte
+    push_utf8(mut b, 0xA2u32)     // U+00A2, 2 bytes
+    push_utf8(mut b, 0x2500u32)   // U+2500, 3 bytes
+    push_utf8(mut b, 0x10300u32)  // not allowlisted, becomes '?'
+    assert b.len() == 1 + 2 + 3 + 1
+    assert b.to_str()? == "$¢─?"
+    let raw = b.view_of()
+    assert raw[0] == 36u8
+    assert raw[1] == 0xC2u8 && raw[2] == 0xA2u8
+    assert raw[3] == 0xE2u8 && raw[4] == 0x94u8 && raw[5] == 0x80u8
+    assert raw[6] == 0x3fu8
+
+    // Defense in depth: raw controls become spaces even if a cell bypasses the writers.
+    let safe = std.bytes.Bytes.with_capacity(16)
+    push_utf8(mut safe, 0x1bu32)
+    push_utf8(mut safe, 0x07u32)
+    push_utf8(mut safe, 0x09u32)
+    push_utf8(mut safe, 0x7fu32)
+    push_utf8(mut safe, 0x9bu32)
+    push_utf8(mut safe, 0x0301u32)
+    push_utf8(mut safe, 0x1f600u32)
+    push_utf8(mut safe, 0xd800u32)
+    push_utf8(mut safe, 0x110000u32)
+    assert safe.to_str()? == "      ???"
+    assert !safe.to_str()?.contains("\x1b") && !safe.to_str()?.contains("\x7f")
+}
+
+test "canvas diff identical frames returns zero bytes" {
+    let a = Canvas.new(4, 3)
+    let b = Canvas.new(4, 3)
+    let d = render_ansi_diff(a, b)
+    assert d.len() == 0
+    assert d.is_empty()
+    a.put_str(1, 1, "xy", .Dim, .Default, false)
+    b.put_str(1, 1, "xy", .Dim, .Default, false)
+    assert render_ansi_diff(a, b).len() == 0
+    // A blank/degenerate pair is also zero bytes.
+    assert render_ansi_diff(Canvas.new(0, 0), Canvas.new(0, 0)).len() == 0
+}
+
+test "canvas diff different sizes falls back to full frame" {
+    let a = Canvas.new(2, 2)
+    let b = Canvas.new(3, 1)
+    b.set_cell(1, 0, "Z", .Dim, .Default, false)
+    let d = render_ansi_diff(a, b)
+    let full = render_ansi(b)
+    assert d.len() == full.len()
+    assert d.to_str()? == full.to_str()?
+    assert d.to_str()?.starts_with("\x1b[?2026h\x1b[H\x1b[0m")
+}
+
+test "canvas diff emits minimal cup and sgr transitions" {
+    let prev = Canvas.new(5, 3)
+    let cur = Canvas.new(5, 3)
+    cur.set_cell(2, 1, "X", .Dim, .Default, false)
+    let d = render_ansi_diff(prev, cur).to_str()?
+    assert d == "\x1b[?2026h\x1b[2;3H\x1b[2mX\x1b[0m\x1b[?2026l"
+
+    // Adjacent changed cells share one cursor move and one pen transition.
+    let prev2 = Canvas.new(6, 1)
+    let cur2 = Canvas.new(6, 1)
+    cur2.put_str(1, 0, "AB", .Dim, .Default, false)
+    assert render_ansi_diff(prev2, cur2).to_str()? == "\x1b[?2026h\x1b[1;2H\x1b[2mAB\x1b[0m\x1b[?2026l"
+
+    // Changed cells on two rows each get their own 1-based CUP.
+    let prev3 = Canvas.new(4, 2)
+    let cur3 = Canvas.new(4, 2)
+    cur3.set_cell(3, 0, "A", .Default, .Default, false)
+    cur3.set_cell(0, 1, "B", .Default, .Default, false)
+    assert render_ansi_diff(prev3, cur3).to_str()? == "\x1b[?2026h\x1b[1;4HA\x1b[2;1HB\x1b[?2026l"
+}
+
+test "canvas diff default background never emits background fill sgr" {
+    // Default-background text change emits no background escapes at all.
+    let prev = Canvas.new(4, 1)
+    let cur = Canvas.new(4, 1)
+    cur.put_str(0, 0, "ok", .Dim, .Default, false)
+    let s = render_ansi_diff(prev, cur).to_str()?
+    assert !s.contains("\x1b[40m") && !s.contains("\x1b[42m") && !s.contains("\x1b[48;")
+    assert s.contains("\x1b[2m") && s.contains("ok")
+
+    // Clearing a non-default background to default uses ESC[0m-style pen reset (here the
+    // frame starts with the default pen, so no SGR at all is needed) and never a bg fill.
+    let prev2 = Canvas.new(1, 1)
+    prev2.set_cell(0, 0, "A", .Default, .Reverse, true)
+    let cur2 = Canvas.new(1, 1)
+    let s2 = render_ansi_diff(prev2, cur2).to_str()?
+    assert s2 == "\x1b[?2026h\x1b[1;1H \x1b[?2026l"
+    assert !s2.contains("\x1b[40m") && !s2.contains("\x1b[42m") && !s2.contains("\x1b[48;")
+
+    // Within one frame: reversed cell followed by default bg cell resets via ESC[0m,
+    // never by emitting a default-background SGR.
+    let prev3 = Canvas.new(2, 1)
+    let cur3 = Canvas.new(2, 1)
+    cur3.set_cell(0, 0, "A", .Dim, .Reverse, false)
+    cur3.set_cell(1, 0, "B", .Default, .Default, false)
+    let s3 = render_ansi_diff(prev3, cur3).to_str()?
+    assert s3 == "\x1b[?2026h\x1b[1;1H\x1b[2m\x1b[7mA\x1b[0mB\x1b[?2026l"
+    assert !s3.contains("\x1b[40m") && !s3.contains("\x1b[48;")
+}
+
+test "terminal attributes never leak when one slot changes from dim to reverse" {
+    let c = Canvas.new(3, 1)
+    c.set_cell(0, 0, "A", .Dim, .Dim, false)
+    c.set_cell(1, 0, "B", .Reverse, .Default, false)
+    c.set_cell(2, 0, "C", .Default, .Reverse, false)
+    assert render_ansi(c).to_str()? == "\x1b[?2026h\x1b[H\x1b[0m\x1b[2mA\x1b[0m\x1b[7mBC\x1b[0m\x1b[?2026l"
+}
+
+test "canvas ignores combining marks and bidi controls at every write boundary" {
+    let c = Canvas.new(3, 1)
+    let text = "a"
+    let raw = std.bytes.Bytes.new()
+    for cp in [0x061cu32, 0x064e, 0x1ab0, 0x1dc0, 0x2028, 0x202e, 0x2067, 0x2069, 0x20dd, 0xfe20, 0xe0100] {
+        assert is_zero_width_scalar(cp)
+        std.text.push_scalar(mut text, cp)
+        c.set_cell_cp(0, 0, cp, .Default, .Default, false)
+        assert c.cell_at(0, 0).glyph == 32u32
+        push_utf8(mut raw, cp)
+    }
+    assert raw.to_str()? == "           "
+    text.push("b")
+    assert draw_cols(text) == 2
+    c.put_str_clipped(0, 0, text, 0, 2, .Default, .Default, false)
+    assert render_ansi_diff(Canvas.new(3, 1), c).to_str()? == "\x1b[?2026h\x1b[1;1Hab\x1b[?2026l"
+}
+
+test "canvas replaces wide BMP emoji and enforces allowlist boundaries" {
+    let c = Canvas.new(6, 1)
+    c.put_str(0, 0, "⌚⏰✅⚡🚀Z", .Default, .Default, false)
+    assert render_ansi_diff(Canvas.new(6, 1), c).to_str()? == "\x1b[?2026h\x1b[1;1H?????Z\x1b[?2026l"
+    assert !is_zero_width_scalar(0x02ffu32)
+    assert !is_zero_width_scalar(0x0370u32)
+    assert !is_zero_width_scalar(0xe01f0u32)
+    assert !is_allowed_glyph(0x2319u32)
+    assert !is_allowed_glyph(0x231bu32)
+    assert !is_allowed_glyph(0x231cu32)
+    assert is_allowed_glyph(0x2500u32) && is_allowed_glyph(0x259fu32)
+    assert !is_allowed_glyph(0x25a0u32)
+    assert is_allowed_glyph(0x25b2u32) && is_allowed_glyph(0x25bcu32)
+    assert !is_allowed_glyph(0x20acu32)
+}

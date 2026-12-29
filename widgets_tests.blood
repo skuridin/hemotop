@@ -1,0 +1,761 @@
+/// Unit tests for `hemotop.widgets`: borders, titles, gauges, paragraphs, sparklines and
+/// the process list, including control-character and Unicode width safety.
+namespace hemotop.widgets
+
+/// Builds the process-row list used by the widget tests.
+/// The visible rows when the 8-row sample list is scrolled to `top_row`.
+priv fn sample_rows_from(top_row: i32) -> Vec<hemotop.model.ProcRowView> {
+    let all = sample_rows()
+    let rows: Vec<hemotop.model.ProcRowView> = []
+    for i in (top_row - 1).to_u64()..all.len() {
+        rows.push(all[i].clone())
+    }
+    rows
+}
+
+priv fn sample_rows() -> Vec<hemotop.model.ProcRowView> {
+    [
+        hemotop.model.ProcRowView { text: "   1 alice  1.0% cmd0", is_current_user: true, is_selected: false },
+        hemotop.model.ProcRowView { text: "   2 bob    2.0% cmd1", is_current_user: false, is_selected: false },
+        hemotop.model.ProcRowView { text: "   3 me     3.0% cmd2", is_current_user: true, is_selected: true },
+        hemotop.model.ProcRowView { text: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", is_current_user: false, is_selected: false },
+        hemotop.model.ProcRowView { text: "   5 me     5.0% cmd4", is_current_user: true, is_selected: false },
+        hemotop.model.ProcRowView { text: "   6 dave   6.0% cmd5", is_current_user: false, is_selected: false },
+        hemotop.model.ProcRowView { text: "   7 eve    7.0% cmd6", is_current_user: false, is_selected: false },
+        hemotop.model.ProcRowView { text: "   8 frank  8.0% cmd7", is_current_user: false, is_selected: false },
+    ]
+}
+
+/// Builds the three-column header used by the widget tests.
+priv fn sample_header() -> Vec<hemotop.model.HeaderCol> {
+    [
+        hemotop.model.HeaderCol { text: "  PID" },
+        hemotop.model.HeaderCol { text: "USER    " },
+        hemotop.model.HeaderCol { text: "CMD" },
+    ]
+}
+
+/// Test helper: decode a cell's scalar glyph.
+priv fn glyph_str(cell: hemotop.canvas.Cell) -> str {
+    std.text.from_scalar(cell.glyph)
+}
+
+/// Test helper: decode the glyph at `(x, y)`.
+priv fn glyph_at(c: hemotop.canvas.Canvas, x: i32, y: i32) -> str {
+    glyph_str(c.cell_at(x, y))
+}
+
+test "widgets rect inner geometry" {
+    assert Rect { x: 0, y: 0, w: 80, h: 24 }.inner() == Rect { x: 1, y: 1, w: 78, h: 22 }
+    assert Rect { x: 5, y: 5, w: 10, h: 2 }.inner() == Rect { x: 6, y: 6, w: 8, h: 0 }
+    assert Rect { x: 5, y: 5, w: 2, h: 2 }.inner() == Rect { x: 6, y: 6, w: 0, h: 0 }
+    assert Rect { x: 5, y: 5, w: 1, h: 1 }.inner() == Rect { x: 6, y: 6, w: 0, h: 0 }
+    assert Rect { x: 5, y: 5, w: 0, h: 7 }.inner() == Rect { x: 6, y: 6, w: 0, h: 5 }
+}
+
+test "widgets border corners and edges" {
+    let c = hemotop.canvas.Canvas.new(14, 8)
+    draw_border(mut c, Rect { x: 0, y: 0, w: 14, h: 8 }, true)
+    assert glyph_at(c, 0, 0) == "╭"
+    assert glyph_at(c, 13, 0) == "╮"
+    assert glyph_at(c, 0, 7) == "╰"
+    assert glyph_at(c, 13, 7) == "╯"
+    assert glyph_at(c, 1, 0) == "─" && glyph_at(c, 12, 0) == "─"
+    assert glyph_at(c, 1, 7) == "─" && glyph_at(c, 12, 7) == "─"
+    assert glyph_at(c, 0, 1) == "│" && glyph_at(c, 0, 6) == "│"
+    assert glyph_at(c, 13, 1) == "│" && glyph_at(c, 13,6) == "│"
+    assert glyph_at(c, 1, 1) == " "
+    assert c.cell_at(0, 0).fg == .Default && c.cell_at(0, 0).bg == .Default && !c.cell_at(0, 0).bold
+    assert c.cell_at(13, 7).fg == .Default && c.cell_at(5, 0).fg == .Default
+
+    let s = hemotop.canvas.Canvas.new(14, 8)
+    draw_border(mut s, Rect { x: 2, y: 1, w: 8, h: 5 }, false)
+    assert glyph_at(s, 2, 1) == "┌"
+    assert glyph_at(s, 9, 1) == "┐"
+    assert glyph_at(s, 2, 5) == "└"
+    assert glyph_at(s, 9, 5) == "┘"
+    assert glyph_at(s, 3, 1) == "─" && glyph_at(s, 8, 1) == "─"
+    assert glyph_at(s, 2, 2) == "│" && glyph_at(s, 9, 4) == "│"
+    assert glyph_at(s, 3, 2) == " " && glyph_at(s, 1, 1) == " "
+    assert glyph_at(s, 10, 1) == " " && glyph_at(s, 2, 6) == " "
+}
+
+test "widgets border degenerate sizes" {
+    let c = hemotop.canvas.Canvas.new(6, 5)
+    draw_border(mut c, Rect { x: 0, y: 0, w: 1, h: 3 }, true)
+    assert glyph_at(c, 0, 0) == "│"
+    assert glyph_at(c, 0, 1) == "│"
+    assert glyph_at(c, 0, 2) == "│"
+    assert glyph_at(c, 0, 3) == " "
+    draw_border(mut c, Rect { x: 2, y: 4, w: 4, h: 1 }, false)
+    assert glyph_at(c, 2, 4) == "─"
+    assert glyph_at(c, 5, 4) == "─"
+    assert glyph_at(c, 1, 4) == " "
+    draw_border(mut c, Rect { x: 0, y: 0, w: 0, h: 4 }, false)
+    draw_border(mut c, Rect { x: 3, y: 3, w: -2, h: -2 }, true)
+    draw_border(mut c, Rect { x: -4, y: -4, w: 3, h: 3 }, true)
+    assert glyph_at(c, 0, 1) == "│"
+    assert glyph_at(c, 0, 4) == " "
+}
+
+test "widgets title offsets match mactop" {
+    let c = hemotop.canvas.Canvas.new(100, 10)
+    let r = Rect { x: 0, y: 0, w: 100, h: 10 }
+    draw_border(mut c, r, true)
+    draw_title_top_left(mut c, r, " ML ", false)
+    draw_title_top_right(mut c, r, " v2.1.8 ", false)
+    draw_title_bottom_center(mut c, r, " Info: i | Layout: l | Color: c | BG: b | Exit: q ", false)
+    // Top-left at x + 2.
+    assert glyph_at(c, 2, 0) == " "
+    assert glyph_at(c, 3, 0) == "M"
+    assert glyph_at(c, 5, 0) == " "
+    assert c.cell_at(3, 0).fg == .Default && c.cell_at(3, 0).bg == .Default && !c.cell_at(3, 0).bold
+    // Border untouched outside titles.
+    assert glyph_at(c, 0, 0) == "╭" && glyph_at(c, 1, 0) == "─"
+    // Top-right at max_x - len - 2 = 100 - 8 - 2 = 90.
+    assert glyph_at(c, 90, 0) == " "
+    assert glyph_at(c, 91, 0) == "v"
+    assert glyph_at(c, 97, 0) == " "
+    assert glyph_at(c, 98, 0) == "─"
+    // Bottom-center at (100 - 50) / 2 = 25; the 50-char title ends with a space at col 74.
+    assert glyph_at(c, 25, 9) == " "
+    assert glyph_at(c, 26, 9) == "I"
+    assert glyph_at(c, 73, 9) == "q"
+    assert glyph_at(c, 74, 9) == " "
+    assert glyph_at(c, 75, 9) == "─"
+    assert glyph_at(c, 99, 9) == "╯"
+}
+
+test "widgets title clipping stays inside rect" {
+    let c = hemotop.canvas.Canvas.new(14, 5)
+    let r = Rect { x: 1, y: 1, w: 10, h: 2 }
+    draw_title_top_left(mut c, r, "0123456789ABCDEF", false)
+    assert glyph_at(c, 2, 1) == " "
+    assert glyph_at(c, 3, 1) == "0"
+    assert glyph_at(c, 9, 1) == "6"
+    assert glyph_at(c, 10, 1) == " "
+    assert glyph_at(c, 11, 1) == " "
+    assert glyph_at(c, 12, 1) == " "
+    // Top-right title wider than the rect clamps to rect.x and is clipped at rect right.
+    let n = hemotop.canvas.Canvas.new(10, 5)
+    let rn = Rect { x: 1, y: 1, w: 6, h: 3 }
+    draw_title_top_right(mut n, rn, "ABCDEFGH", false)
+    assert glyph_at(n, 1, 1) == "A"
+    assert glyph_at(n, 6, 1) == "F"
+    assert glyph_at(n, 7, 1) == " "
+    assert glyph_at(n, 0, 1) == " "
+    // Bottom-center wider than the rect clamps to rect.x.
+    let b = hemotop.canvas.Canvas.new(10, 5)
+    let rb = Rect { x: 2, y: 1, w: 5, h: 3 }
+    draw_title_bottom_center(mut b, rb, "0123456789", false)
+    assert glyph_at(b, 2, 3) == "0"
+    assert glyph_at(b, 6, 3) == "4"
+    assert glyph_at(b, 7, 3) == " "
+    assert glyph_at(b, 1, 3) == " "
+    // Empty title and empty rects are no-ops.
+    draw_title_top_left(mut b, rb, "", true)
+    draw_title_top_right(mut b, Rect { x: 0, y: 0, w: 0, h: 0 }, "X", true)
+    assert glyph_at(b, 2, 3) == "0"
+}
+
+test "widgets title offsets count display columns and sanitize" {
+    let c = hemotop.canvas.Canvas.new(20, 5)
+    let r = Rect { x: 0, y: 0, w: 20, h: 3 }
+    draw_border(mut c, r, true)
+    let zw = std.text.from_scalar(0x0301u32)
+    // Visible columns "abcd" = 4 (not 5 scalars / 6 bytes): x = 20 - 4 - 2 = 14.
+    draw_title_top_right(mut c, r, "ab${zw}cd", false)
+    assert glyph_at(c, 14, 0) == "a"
+    assert glyph_at(c, 15, 0) == "b"
+    assert glyph_at(c, 16, 0) == "c"
+    assert glyph_at(c, 17, 0) == "d"
+    assert glyph_at(c, 18, 0) == "─" && glyph_at(c, 19, 0) == "╮"
+    // Wide scalars count one column each and are replaced by '?':
+    // centered at x = (20 - 2) / 2 = 9.
+    draw_title_bottom_center(mut c, r, "数据", false)
+    assert glyph_at(c, 9, 2) == "?" && glyph_at(c, 10, 2) == "?"
+    assert glyph_at(c, 8, 2) == "─" && glyph_at(c, 11, 2) == "─"
+    assert glyph_at(c, 0, 2) == "╰" && glyph_at(c, 19, 2) == "╯"
+    // Control characters in a title become spaces, never raw escapes.
+    let e = hemotop.canvas.Canvas.new(12, 3)
+    draw_title_top_left(mut e, Rect { x: 0, y: 0, w: 12, h: 3 }, "A\x1b[31mB", false)
+    assert glyph_at(e, 2, 0) == "A"
+    assert glyph_at(e, 3, 0) == " " && glyph_at(e, 4, 0) == "["
+    assert glyph_at(e, 5, 0) == "3" && glyph_at(e, 8, 0) == "B"
+    let s = hemotop.canvas.render_ansi(e).to_str()?
+    assert !s.contains("\x1b[31m")
+}
+
+test "widgets gauge bar and label contrast" {
+    let c = hemotop.canvas.Canvas.new(22, 7)
+    let r = Rect { x: 0, y: 0, w: 22, h: 7 }
+    draw_gauge(mut c, r, "CPU 50%", 50, "")
+    // Square block + title at x + 2.
+    assert glyph_at(c, 0, 0) == "┌" && glyph_at(c, 21, 0) == "┐"
+    assert glyph_at(c, 0, 6) == "└" && glyph_at(c, 21, 6) == "┘"
+    assert glyph_at(c, 2, 0) == "C" && glyph_at(c, 8, 0) == "%"
+    assert c.cell_at(2, 0).fg == .Default && c.cell_at(2, 0).bg == .Default
+    // Inner rect (1, 1, 20, 5): bar_width = 50 * 20 / 100 = 10.
+    // Row 3 holds the label; the other four inner rows are pure bar cells on the left
+    // and untouched default cells on the right.
+    for y: i32 in 1..6 {
+        if y != 3 {
+            for x: i32 in 1..11 {
+                let cell = c.cell_at(x, y)
+                assert glyph_str(cell) == " " && cell.bg == .Reverse && cell.fg == .Default
+            }
+            for x: i32 in 11..21 {
+                let cell = c.cell_at(x, y)
+                assert glyph_str(cell) == " " && cell.bg == .Default && cell.fg == .Default
+            }
+        }
+    }
+    // Label "50%" centered: x = 1 + 10 - 1 = 10, y = 1 + (5 - 1) / 2 = 3.
+    assert glyph_at(c, 10, 3) == "5"
+    assert c.cell_at(10, 3).fg == .Default && c.cell_at(10, 3).bg == .Reverse
+    assert glyph_at(c, 11, 3) == "0"
+    assert c.cell_at(11, 3).fg == .Default && c.cell_at(11, 3).bg == .Default
+    assert glyph_at(c, 12, 3) == "%"
+    assert c.cell_at(12, 3).fg == .Default && c.cell_at(12, 3).bg == .Default
+    assert glyph_at(c, 9, 3) == " " && glyph_at(c, 13, 3) == " "
+    // No label on other rows.
+    assert glyph_at(c, 10, 2) == " " && glyph_at(c, 10, 4) == " "
+}
+
+test "widgets gauge custom label and clamps" {
+    // 100% with default label: every label cell is inside the bar.
+    let full = hemotop.canvas.Canvas.new(12, 5)
+    draw_gauge(mut full, Rect { x: 0, y: 0, w: 12, h: 5 }, "", 100, "")
+    // inner (1, 1, 10, 3), label "100%" at x = 1 + 5 - 2 = 4, y = 1 + 1 = 2.
+    assert glyph_at(full, 4, 2) == "1"
+    assert glyph_at(full, 5, 2) == "0"
+    assert glyph_at(full, 6, 2) == "0"
+    assert glyph_at(full, 7, 2) == "%"
+    assert full.cell_at(4, 2).fg == .Default && full.cell_at(4, 2).bg == .Reverse
+    assert full.cell_at(7, 2).fg == .Default && full.cell_at(7, 2).bg == .Reverse
+    assert glyph_at(full, 0, 1) == "│" && glyph_at(full, 11, 1) == "│"
+
+    // Zero percent with custom label: nothing filled, label is default fg/bg.
+    let zero = hemotop.canvas.Canvas.new(20, 5)
+    draw_gauge(mut zero, Rect { x: 0, y: 0, w: 20, h: 5 }, "", 0, "idle")
+    // inner (1, 1, 18, 3), label "idle" at x = 1 + 9 - 2 = 8, y = 2.
+    assert glyph_at(zero, 8, 2) == "i"
+    assert glyph_at(zero, 9, 2) == "d"
+    assert glyph_at(zero, 10, 2) == "l"
+    assert glyph_at(zero, 11, 2) == "e"
+    assert zero.cell_at(8, 2).fg == .Default && zero.cell_at(8, 2).bg == .Default
+    assert zero.cell_at(11, 2).fg == .Default && zero.cell_at(11, 2).bg == .Default
+    for x: i32 in 1..19 {
+        assert zero.cell_at(x, 1).bg == .Default && zero.cell_at(x, 3).bg == .Default
+    }
+
+    // Custom label over a full bar: label uses reverse video.
+    let on = hemotop.canvas.Canvas.new(20, 5)
+    draw_gauge(mut on, Rect { x: 0, y: 0, w: 20, h: 5 }, "", 100, "ON")
+    // label "ON" at x = 1 + 9 - 1 = 9, y = 2.
+    assert glyph_at(on, 9, 2) == "O" && glyph_at(on, 10, 2) == "N"
+    assert on.cell_at(9, 2).fg == .Default && on.cell_at(9, 2).bg == .Reverse
+    assert on.cell_at(10, 2).fg == .Default && on.cell_at(10, 2).bg == .Reverse
+
+    // Percent clamping: negative -> 0, over 100 -> full inner width.
+    let lo = hemotop.canvas.Canvas.new(12, 5)
+    draw_gauge(mut lo, Rect { x: 0, y: 0, w: 12, h: 5 }, "", -20, "")
+    for x: i32 in 1..11 {
+        assert lo.cell_at(x, 1).bg == .Default && lo.cell_at(x, 3).bg == .Default
+    }
+    assert glyph_at(lo, 4, 2) == "-"
+    assert lo.cell_at(4, 2).fg == .Default && lo.cell_at(4, 2).bg == .Default
+    let hi = hemotop.canvas.Canvas.new(12, 5)
+    draw_gauge(mut hi, Rect { x: 0, y: 0, w: 12, h: 5 }, "", 250, "")
+    for x: i32 in 1..11 {
+        assert hi.cell_at(x, 1).bg == .Reverse && hi.cell_at(x, 3).bg == .Reverse
+    }
+    assert glyph_at(hi, 4, 2) == "2"
+    assert hi.cell_at(4, 2).fg == .Default && hi.cell_at(4, 2).bg == .Reverse
+}
+
+test "widgets gauge label centers by display columns" {
+    // Inner (1, 1, 10, 3): center base = 1 + 5 = 6, y = 2.
+    // "éé" is 2 display columns / 4 bytes -> label_x = 6 - 1 = 5 (not 6 - 2 = 4).
+    let c = hemotop.canvas.Canvas.new(12, 5)
+    draw_gauge(mut c, Rect { x: 0, y: 0, w: 12, h: 5 }, "", 0, "éé")
+    assert glyph_at(c, 5, 2) == "é" && glyph_at(c, 6, 2) == "é"
+    assert glyph_at(c, 4, 2) == " " && c.cell_at(4, 2).fg == .Default
+    assert glyph_at(c, 7, 2) == " " && c.cell_at(7, 2).fg == .Default
+    assert c.cell_at(5, 2).fg == .Default && c.cell_at(5, 2).bg == .Default
+
+    // Wide CJK label: 2 display columns, each rendered as a one-column '?'.
+    let w = hemotop.canvas.Canvas.new(12, 5)
+    draw_gauge(mut w, Rect { x: 0, y: 0, w: 12, h: 5 }, "", 0, "数据")
+    assert glyph_at(w, 5, 2) == "?" && glyph_at(w, 6, 2) == "?"
+    assert glyph_at(w, 4, 2) == " " && glyph_at(w, 7, 2) == " "
+
+    // Combining mark is skipped: "e◌́e" is still 2 display columns, both 'e' cells are drawn.
+    let m = hemotop.canvas.Canvas.new(12, 5)
+    let zw = std.text.from_scalar(0x0301u32)
+    draw_gauge(mut m, Rect { x: 0, y: 0, w: 12, h: 5 }, "", 0, "e${zw}e")
+    assert glyph_at(m, 5, 2) == "e" && glyph_at(m, 6, 2) == "e"
+    assert glyph_at(m, 4, 2) == " " && glyph_at(m, 7, 2) == " "
+
+    // Control characters in a custom label are stored as spaces, never emitted raw.
+    // "\x1b[31m" is 5 display columns -> label_x = 1 + 5 - 2 = 4: space, [, 3, 1, m.
+    let e = hemotop.canvas.Canvas.new(12, 5)
+    draw_gauge(mut e, Rect { x: 0, y: 0, w: 12, h: 5 }, "", 0, "\x1b[31m")
+    let s = hemotop.canvas.render_ansi(e).to_str()?
+    assert !s.contains("\x1b[31m")
+    assert glyph_at(e, 4, 2) == " " && glyph_at(e, 5, 2) == "["
+    assert glyph_at(e, 6, 2) == "3" && glyph_at(e, 7, 2) == "1" && glyph_at(e, 8, 2) == "m"
+}
+
+test "widgets gauge bar width truncates" {
+    // inner (1, 1, 6, 2): 33 * 6 / 100 = 1 (integer truncation), 50 * 6 / 100 = 3, 99 * 6 / 100 = 5.
+    let a = hemotop.canvas.Canvas.new(8, 4)
+    draw_gauge(mut a, Rect { x: 0, y: 0, w: 8, h: 4 }, "", 33, "")
+    assert a.cell_at(1, 1).bg == .Reverse && a.cell_at(2, 1).bg == .Default
+    assert a.cell_at(1, 2).bg == .Reverse && a.cell_at(2, 2).bg == .Default
+    // Label "33%" at x = 1 + 3 - 1 = 3, y = 1 + (2 - 1) / 2 = 1: outside the 1-cell bar.
+    assert glyph_at(a, 3, 1) == "3" && glyph_at(a, 4, 1) == "3" && glyph_at(a, 5, 1) == "%"
+    assert a.cell_at(3, 1).fg == .Default && a.cell_at(3, 1).bg == .Default
+    let b = hemotop.canvas.Canvas.new(8, 4)
+    draw_gauge(mut b, Rect { x: 0, y: 0, w: 8, h: 4 }, "", 50, "")
+    assert b.cell_at(3, 1).bg == .Reverse && b.cell_at(4, 1).bg == .Default
+    let d = hemotop.canvas.Canvas.new(8, 4)
+    draw_gauge(mut d, Rect { x: 0, y: 0, w: 8, h: 4 }, "", 99, "")
+    assert d.cell_at(5, 1).bg == .Reverse && d.cell_at(6, 1).bg == .Default
+    // Label "99%" is at x = 1 + 3 - 1 = 3, y = 1; all three label cells sit inside the 5-cell bar.
+    assert glyph_at(d, 3, 1) == "9" && glyph_at(d, 4, 1) == "9" && glyph_at(d, 5, 1) == "%"
+    assert d.cell_at(3, 1).fg == .Default && d.cell_at(3, 1).bg == .Reverse
+    assert d.cell_at(5, 1).fg == .Default && d.cell_at(5, 1).bg == .Reverse
+}
+
+test "widgets gauge tiny rect stays inside borders" {
+    let c = hemotop.canvas.Canvas.new(8, 5)
+    draw_gauge(mut c, Rect { x: 1, y: 1, w: 3, h: 3 }, "", 50, "")
+    // inner is (2, 2, 1, 1): bar_width = 50 * 1 / 100 = 0; label "50%" clipped to the single inner column.
+    assert glyph_at(c, 1, 1) == "┌" && glyph_at(c, 3, 1) == "┐"
+    assert glyph_at(c, 1, 2) == "│" && glyph_at(c, 3, 2) == "│"
+    assert glyph_at(c, 2, 2) == "0"
+    assert c.cell_at(2, 2).fg == .Default && c.cell_at(2, 2).bg == .Default
+    assert glyph_at(c, 1, 3) == "└" && glyph_at(c, 3, 3) == "┘"
+    assert glyph_at(c, 4, 2) == " " && glyph_at(c, 0, 2) == " "
+    // A title longer than the panel preserves the top-right corner.
+    let t = hemotop.canvas.Canvas.new(8, 5)
+    draw_gauge(mut t, Rect { x: 1, y: 1, w: 3, h: 3 }, "TITLE", 50, "")
+    assert glyph_at(t, 1, 1) == "┌" && glyph_at(t, 3, 1) == "┐"
+    assert glyph_at(t, 0, 1) == " " && glyph_at(t, 4, 1) == " "
+    assert glyph_at(t, 2, 1) == "─"
+    // Height 2 has no inner rows: nothing is drawn between the borders.
+    let flat = hemotop.canvas.Canvas.new(10, 4)
+    draw_gauge(mut flat, Rect { x: 0, y: 0, w: 10, h: 2 }, "", 100, "ON")
+    assert glyph_at(flat, 0, 0) == "┌" && glyph_at(flat, 9, 0) == "┐"
+    assert glyph_at(flat, 0, 1) == "└" && glyph_at(flat, 9, 1) == "┘"
+    assert glyph_at(flat, 5, 1) == "─" && flat.cell_at(5, 1).bg == .Reverse
+    assert flat.cell_at(0, 1).bg == .Default && flat.cell_at(9, 1).bg == .Default
+    assert glyph_at(flat, 5, 2) == " "
+}
+
+test "widgets paragraph wraps and clips" {
+    let c = hemotop.canvas.Canvas.new(14, 8)
+    let lines: Vec<str> = ["hello world foo", "short", "", "abcdefghijklmnop"]
+    draw_paragraph(mut c, Rect { x: 0, y: 0, w: 14, h: 8 }, "Net", lines)
+    assert glyph_at(c, 0, 0) == "┌" && glyph_at(c, 13, 0) == "┐"
+    assert glyph_at(c, 2, 0) == "N" && c.cell_at(2, 0).fg == .Default && c.cell_at(2, 0).bg == .Default
+    // Row 1: "hello world" (11 cols) at x = 1.
+    for i: i32 in 0..11 {
+        let cell = c.cell_at(1 + i, 1)
+        assert cell.fg == .Default && cell.bg == .Default
+        assert glyph_str(cell).len() == 1
+    }
+    assert glyph_at(c, 1, 1) == "h"
+    assert glyph_at(c, 11, 1) == "d"
+    assert glyph_at(c, 12, 1) == " "
+    // Row 2: "foo"; row 3: "short"; row 4: blank; row 5: hard-split chunk; row 6: remainder.
+    assert glyph_at(c, 1, 2) == "f" && glyph_at(c, 3, 2) == "o" && glyph_at(c, 4, 2) == " "
+    assert glyph_at(c, 1, 3) == "s" && glyph_at(c, 5, 3) == "t" && glyph_at(c, 6, 3) == " "
+    for x: i32 in 1..13 {
+        assert glyph_at(c, x, 4) == " "
+    }
+    assert glyph_at(c, 1, 5) == "a" && glyph_at(c, 12, 5) == "l"
+    assert glyph_at(c, 1, 6) == "m" && glyph_at(c, 4, 6) == "p" && glyph_at(c, 5, 6) == " "
+    // Row 6 is the last inner row; the bottom border sits at y = 7.
+    assert glyph_at(c, 13, 6) == "│" && glyph_at(c, 13, 7) == "┘" && glyph_at(c, 1, 7) == "─"
+
+    // Vertical clipping: only inner_h = 3 rows are drawn; the bottom border stays intact.
+    let v = hemotop.canvas.Canvas.new(14, 5)
+    let vlines: Vec<str> = ["hello world foo", "short", "", "abcdefghijklmnop"]
+    draw_paragraph(mut v, Rect { x: 0, y: 0, w: 14, h: 5 }, "Net", vlines)
+    assert glyph_at(v, 1, 1) == "h"
+    assert glyph_at(v, 1, 2) == "f"
+    assert glyph_at(v, 1, 3) == "s"
+    assert glyph_at(v, 1, 4) == "─" && glyph_at(v, 12, 4) == "─"
+    assert glyph_at(v, 0, 4) == "└" && glyph_at(v, 13, 4) == "┘"
+
+    // A word exactly the inner width fits on one row; the next word wraps.
+    let w = hemotop.canvas.Canvas.new(14, 5)
+    let wlines: Vec<str> = ["abcdefghijkl mn"]
+    draw_paragraph(mut w, Rect { x: 0, y: 0, w: 14, h: 5 }, "", wlines)
+    assert glyph_at(w, 1, 1) == "a" && glyph_at(w, 12, 1) == "l"
+    assert glyph_at(w, 1, 2) == "m" && glyph_at(w, 2, 2) == "n" && glyph_at(w, 3, 2) == " "
+}
+
+test "widgets paragraph unicode and degenerate" {
+    let c = hemotop.canvas.Canvas.new(8, 5)
+    let lines: Vec<str> = ["••••••••"]
+    draw_paragraph(mut c, Rect { x: 0, y: 0, w: 8, h: 5 }, "", lines)
+    // inner (1, 1, 6, 3): 8 bullets wrap 6 + 2.
+    for x: i32 in 1..7 {
+        let cell = c.cell_at(x, 1)
+        assert glyph_str(cell) == "•" && cell.fg == .Default && cell.bg == .Default
+    }
+    assert glyph_at(c, 1, 2) == "•" && glyph_at(c, 2, 2) == "•"
+    assert glyph_at(c, 3, 2) == " " && glyph_at(c, 4, 2) == " "
+    assert glyph_at(c, 6, 1) == "•" && glyph_at(c, 7, 1) == "│"
+
+    // Zero-width inner rect and height-2 rect draw no text and no trap.
+    let z = hemotop.canvas.Canvas.new(6, 4)
+    let zl: Vec<str> = ["hello world"]
+    draw_paragraph(mut z, Rect { x: 0, y: 0, w: 2, h: 4 }, "", zl)
+    assert glyph_at(z, 0, 0) == "┌" && glyph_at(z, 1, 0) == "┐"
+    assert glyph_at(z, 0, 1) == "│" && glyph_at(z, 1, 1) == "│"
+    assert glyph_at(z, 2, 1) == " "
+    let h2 = hemotop.canvas.Canvas.new(10, 4)
+    let hl: Vec<str> = ["hello"]
+    draw_paragraph(mut h2, Rect { x: 0, y: 0, w: 10, h: 2 }, "", hl)
+    assert glyph_at(h2, 0, 0) == "┌" && glyph_at(h2, 9, 0) == "┐"
+    assert glyph_at(h2, 4, 1) == "─" && glyph_at(h2, 4, 2) == " "
+}
+
+test "widgets paragraph wraps combining marks and wide glyphs by display columns" {
+    let zw = std.text.from_scalar(0x0301u32)
+    // Build "a◌́b◌́...l◌́": 12 visible columns, 24 scalars.
+    let marked = ""
+    let letters = "abcdefghijkl"
+    for ch: u32 in letters.chars() {
+        std.text.push_scalar(mut marked, ch)
+        std.text.push(mut marked, zw)
+    }
+    assert hemotop.canvas.draw_cols(marked) == 12
+    // Inner (1, 1, 10, 3): hard-split by visible columns -> row 1 a..j, row 2 k,l.
+    let c = hemotop.canvas.Canvas.new(12, 5)
+    let lines: Vec<str> = [marked]
+    draw_paragraph(mut c, Rect { x: 0, y: 0, w: 12, h: 5 }, "", lines)
+    let expect = "abcdefghijkl"
+    let ei: u32 = 0
+    for ch: u32 in expect.chars() {
+        let col = 1 + (ei % 10).to_i32()
+        let row = 1 + (ei / 10).to_i32()
+        assert glyph_at(c, col, row) == std.text.from_scalar(ch)
+        ei += 1
+    }
+    assert glyph_at(c, 11, 1) == "│" && glyph_at(c, 1, 3) == " " && c.cell_at(1, 3).fg == .Default
+    assert glyph_at(c, 0, 4) == "└" && glyph_at(c, 11, 4) == "┘"
+
+    // Fast path: 10 letters with combining marks fit inner_w = 10 in a single row (no wrap).
+    let ten = ""
+    for i: u32 in 0..10 {
+        std.text.push_scalar(mut ten, 97u32 + i)
+        std.text.push(mut ten, zw)
+    }
+    let fast = hemotop.canvas.Canvas.new(12, 4)
+    let fl: Vec<str> = [ten]
+    draw_paragraph(mut fast, Rect { x: 0, y: 0, w: 12, h: 4 }, "", fl)
+    assert glyph_at(fast, 1, 1) == "a" && glyph_at(fast, 10, 1) == "j"
+    assert glyph_at(fast, 1, 2) == " " && fast.cell_at(1, 2).fg == .Default
+
+    // Hard-splitting wide glyphs: each CJK scalar occupies one cell (rendered as '?').
+    let w = hemotop.canvas.Canvas.new(6, 5)
+    let wl: Vec<str> = ["数据数据数据"]
+    draw_paragraph(mut w, Rect { x: 0, y: 0, w: 6, h: 5 }, "", wl)
+    // Inner (1, 1, 4, 3): 6 wide scalars wrap 4 + 2.
+    for x: i32 in 1..5 {
+        assert glyph_at(w, x, 1) == "?"
+    }
+    assert glyph_at(w, 5, 1) == "│"
+    assert glyph_at(w, 1, 2) == "?" && glyph_at(w, 2, 2) == "?"
+    assert glyph_at(w, 3, 2) == " " && w.cell_at(3, 2).fg == .Default
+}
+
+test "widgets sparkline connects levels and scales to max" {
+    let c = hemotop.canvas.Canvas.new(12, 8)
+    let values: Vec<f64> = [0.0, 8.0, 4.0, 2.0, 8.0, 6.0, 1.0, 3.0, 5.0, 7.0, 8.0, 4.0, 0.0, 8.0, 8.0]
+    draw_sparkline(mut c, Rect { x: 0, y: 0, w: 12, h: 8 }, "Power", "Avg: 3.5W", values, 8.0)
+    assert glyph_at(c, 0, 0) == "┌" && glyph_at(c, 11, 0) == "┐"
+    assert glyph_at(c, 2, 0) == "P" && c.cell_at(2, 0).fg == .Default && c.cell_at(2, 0).bg == .Default
+    // Inner (1, 1, 10, 6): title row y = 1, line bottom row y = 6, bar_height = 5.
+    assert glyph_at(c, 1, 1) == "A" && glyph_at(c, 9, 1) == "W"
+    assert glyph_at(c, 10, 1) == " " && c.cell_at(1, 1).fg == .Default && c.cell_at(1, 1).bg == .Default
+    // Rightmost 10 values: [6, 1, 3, 5, 7, 8, 4, 0, 8, 8].
+    // Five rows give levels 0..4: [3, 1, 2, 3, 4, 4, 2, 0, 4, 4].
+    let expected = ["    ╭─╮ ╭─", "─╮ ╭╯ │ │ ", " │╭╯  ╰╮│ ", " ╰╯    ││ ", "       ╰╯ "]
+    for row: i32 in 0..5 {
+        let x: i32 = 1
+        for cp: u32 in expected[row.to_u64()].chars() {
+            let cell = c.cell_at(x, row + 2)
+            assert cell.glyph == cp
+            assert cell.fg == .Default && cell.bg == .Default
+            x += 1
+        }
+    }
+    // Borders intact.
+    assert glyph_at(c, 0, 7) == "└" && glyph_at(c, 11, 7) == "┘"
+    assert glyph_at(c, 0, 2) == "│" && glyph_at(c, 11, 2) == "│"
+}
+
+test "widgets sparkline few values and zero max" {
+    let c = hemotop.canvas.Canvas.new(8, 6)
+    let values: Vec<f64> = [4.0, 8.0]
+    draw_sparkline(mut c, Rect { x: 0, y: 0, w: 8, h: 6 }, "G", "T", values, 8.0)
+    // Inner (1, 1, 6, 4): title row y = 1, bottom y = 4, bar_height = 3.
+    assert glyph_at(c, 1, 1) == "T" && glyph_at(c, 2, 1) == " "
+    // Only the two values are drawn, starting at the left column.
+    assert glyph_at(c, 1, 4) == " " && glyph_at(c, 1, 3) == "─" && glyph_at(c, 1, 2) == " "
+    assert glyph_at(c, 2, 4) == " " && glyph_at(c, 2, 3) == "╯" && glyph_at(c, 2, 2) == "╭"
+    assert glyph_at(c, 3, 4) == " " && glyph_at(c, 3, 2) == " "
+    assert glyph_at(c, 6, 4) == " " && glyph_at(c, 0, 4) == "│" && glyph_at(c, 7, 4) == "│"
+
+    // Non-positive max_val renders every column at baseline height without trapping.
+    let z = hemotop.canvas.Canvas.new(8, 6)
+    let zv: Vec<f64> = [1.0, 2.0, 3.0]
+    draw_sparkline(mut z, Rect { x: 0, y: 0, w: 8, h: 6 }, "", "T", zv, 0.0)
+    assert glyph_at(z, 1, 4) == "─" && glyph_at(z, 2, 4) == "─" && glyph_at(z, 3, 4) == "─"
+    assert glyph_at(z, 1, 3) == " " && glyph_at(z, 2, 3) == " " && glyph_at(z, 3, 3) == " "
+
+    // Height 3 leaves only the title row (bar_height = 0) and height 2 leaves no inner rows.
+    let t = hemotop.canvas.Canvas.new(8, 5)
+    draw_sparkline(mut t, Rect { x: 0, y: 0, w: 8, h: 3 }, "", "OnlyTitle", zv, 3.0)
+    // "OnlyTitle" clipped to inner_w = 6 shows "OnlyTi"; the right border at col 7 stays intact.
+    assert glyph_at(t, 1, 1) == "O" && glyph_at(t, 6, 1) == "i" && glyph_at(t, 7, 1) == "│"
+    assert glyph_at(t, 1, 2) == "─" && glyph_at(t, 2, 2) == "─"
+    assert glyph_at(t, 7, 2) == "┘"
+    let f = hemotop.canvas.Canvas.new(8, 5)
+    draw_sparkline(mut f, Rect { x: 0, y: 0, w: 8, h: 2 }, "", "Title", zv, 3.0)
+    assert glyph_at(f, 4, 1) == "─" && glyph_at(f, 4, 2) == " "
+}
+
+test "widgets process header and row styles" {
+    let c = hemotop.canvas.Canvas.new(30, 8)
+    let r = Rect { x: 0, y: 0, w: 30, h: 8 }
+    draw_process_list(mut c, r, "Process List", false, sample_header(), sample_rows_from(1), 1, 8, "")
+    // Block + title.
+    assert glyph_at(c, 0, 0) == "┌" && glyph_at(c, 29, 0) == "┐"
+    assert glyph_at(c, 2, 0) == "P" && c.cell_at(2, 0).fg == .Default && c.cell_at(2, 0).bg == .Default
+    assert !c.cell_at(2, 0).bold && !c.cell_at(3, 0).bold
+    // Sticky header at y = 1: "  PID|USER    |CMD" in reverse video.
+    assert glyph_at(c, 1, 1) == " " && c.cell_at(1, 1).fg == .Default && c.cell_at(1, 1).bg == .Reverse
+    assert glyph_at(c, 3, 1) == "P" && glyph_at(c, 4, 1) == "I" && glyph_at(c, 5, 1) == "D"
+    assert glyph_at(c, 6, 1) == "|" && c.cell_at(6, 1).fg == .Default && c.cell_at(6, 1).bg == .Reverse
+    assert glyph_at(c, 7, 1) == "U" && glyph_at(c, 14, 1) == " "
+    assert glyph_at(c, 15, 1) == "|" && glyph_at(c, 16, 1) == "C" && glyph_at(c, 18, 1) == "D"
+    assert glyph_at(c, 19, 1) == " " && c.cell_at(19, 1).fg == .Default && c.cell_at(19, 1).bg == .Default
+    assert glyph_at(c, 0, 1) == "│" && glyph_at(c, 29, 1) == "│"
+    // Data rows start at y = 2 (inner (1, 1, 28, 6): header + 5 data rows).
+    // Row text is placed starting at inner.x = 1, so text index i sits at column 1 + i.
+    // rows[0] = "   1 alice  1.0% cmd0" (21 chars): current user -> terminal defaults.
+    assert glyph_at(c, 1, 2) == " " && c.cell_at(1, 2).fg == .Default && c.cell_at(1, 2).bg == .Default
+    assert glyph_at(c, 4, 2) == "1" && glyph_at(c, 6, 2) == "a" && glyph_at(c, 16, 2) == "%"
+    assert glyph_at(c, 21, 2) == "0" && c.cell_at(21, 2).fg == .Default
+    assert glyph_at(c, 22, 2) == " " && c.cell_at(22, 2).fg == .Default && c.cell_at(22, 2).bg == .Default
+    // rows[1]: other user -> Dim on Default.
+    assert glyph_at(c, 4, 3) == "2" && c.cell_at(4, 3).fg == .Dim && c.cell_at(4, 3).bg == .Default
+    // rows[2] = "   3 me     3.0% cmd2" (21 chars): selected -> reverse video, padded across inner_w = 28.
+    for x: i32 in 1..29 {
+        let cell = c.cell_at(x, 4)
+        assert cell.fg == .Default && cell.bg == .Reverse
+    }
+    assert glyph_at(c, 4, 4) == "3" && glyph_at(c, 6, 4) == "m" && glyph_at(c, 7, 4) == "e"
+    assert glyph_at(c, 16, 4) == "%" && glyph_at(c, 21, 4) == "2"
+    assert glyph_at(c, 22, 4) == " " && glyph_at(c, 28, 4) == " "
+    // rows[3]: long other-user row clipped at inner_w, borders untouched.
+    assert glyph_at(c, 1, 5) == "A" && c.cell_at(1, 5).fg == .Dim && c.cell_at(1, 5).bg == .Default
+    assert glyph_at(c, 27, 5) == "0" && glyph_at(c, 28, 5) == "1"
+    assert glyph_at(c, 29, 5) == "│" && c.cell_at(29, 5).fg == .Default
+    // rows[4]: last visible row, current user, more rows below -> ▼ at the last inner column.
+    assert glyph_at(c, 1, 6) == " " && c.cell_at(1, 6).fg == .Default && c.cell_at(1, 6).bg == .Default
+    assert glyph_at(c, 4, 6) == "5" && glyph_at(c, 28, 6) == "▼"
+    assert c.cell_at(28, 6).fg == .Default && c.cell_at(28, 6).bg == .Default
+    // No ▲ when top_row = 1: (28, 2) stays blank.
+    assert glyph_at(c, 28, 2) == " " && c.cell_at(28, 2).fg == .Default
+    // Rows 5..7 are not drawn; bottom border is intact.
+    assert glyph_at(c, 1, 7) == "─" && glyph_at(c, 28, 7) == "─"
+    assert glyph_at(c, 0, 7) == "└" && glyph_at(c, 29, 7) == "┘"
+}
+
+test "widgets process scroll indicators" {
+    // top_row = 3: rows[2..6] shown; ▲ at (28, 2) and ▼ at (28, 6).
+    let c = hemotop.canvas.Canvas.new(30, 8)
+    let r = Rect { x: 0, y: 0, w: 30, h: 8 }
+    draw_process_list(mut c, r, "P", false, sample_header(), sample_rows_from(3), 3, 8, "")
+    assert glyph_at(c, 28, 2) == "▲" && c.cell_at(28, 2).fg == .Default && c.cell_at(28, 2).bg == .Default
+    assert glyph_at(c, 4, 2) == "3" && c.cell_at(4, 2).fg == .Default && c.cell_at(4, 2).bg == .Reverse
+    assert glyph_at(c, 27, 2) == " " && c.cell_at(27, 2).fg == .Default && c.cell_at(27, 2).bg == .Reverse
+    assert glyph_at(c, 1, 3) == "A" && c.cell_at(1, 3).fg == .Dim
+    assert glyph_at(c, 1, 4) == " " && c.cell_at(1, 4).fg == .Default && glyph_at(c, 4, 4) == "5"
+    assert glyph_at(c, 1, 5) == " " && glyph_at(c, 4, 5) == "6" && c.cell_at(4, 5).fg == .Dim
+    assert glyph_at(c, 1, 6) == " " && glyph_at(c, 4, 6) == "7" && c.cell_at(4, 6).fg == .Dim
+    assert glyph_at(c, 28, 6) == "▼" && c.cell_at(28, 6).fg == .Default && c.cell_at(28, 6).bg == .Default
+
+    // top_row = 4: rows[3..7] fit exactly; ▲ present, ▼ absent.
+    let l = hemotop.canvas.Canvas.new(30, 8)
+    draw_process_list(mut l, r, "P", false, sample_header(), sample_rows_from(4), 4, 8, "")
+    assert glyph_at(l, 28, 2) == "▲" && l.cell_at(28, 2).fg == .Default
+    assert glyph_at(l, 1, 2) == "A" && l.cell_at(1, 2).fg == .Dim
+    assert glyph_at(l, 1, 6) == " " && glyph_at(l, 4, 6) == "8" && l.cell_at(4, 6).fg == .Dim
+    assert glyph_at(l, 28, 6) == " " && l.cell_at(28, 6).fg == .Default && l.cell_at(28, 6).bg == .Default
+
+}
+
+test "widgets process empty list never shows scroll arrows" {
+    let c = hemotop.canvas.Canvas.new(20, 6)
+    let none: Vec<hemotop.model.ProcRowView> = []
+    draw_process_list(mut c, Rect { x: 0, y: 0, w: 20, h: 6 }, "P", false, sample_header(), none, 1, 0, "")
+    // inner (1, 1, 18, 4): header at y = 1, data rows y = 2..4, bottom border at y = 5.
+    assert glyph_at(c, 3, 1) == "P" && c.cell_at(3, 1).bg == .Reverse
+    assert glyph_at(c, 18, 2) == " " && c.cell_at(18, 2).fg == .Default && c.cell_at(18, 2).bg == .Default
+    assert glyph_at(c, 18, 4) == " " && c.cell_at(18, 4).fg == .Default && c.cell_at(18, 4).bg == .Default
+    assert glyph_at(c, 18, 5) == "─" && glyph_at(c, 1, 2) == " " && c.cell_at(1, 2).fg == .Default
+}
+
+test "widgets process clipping and edge cases" {
+    // Header wider than the inner rect is clipped to inner_w and never touches the border.
+    let h = hemotop.canvas.Canvas.new(10, 5)
+    let hh: Vec<hemotop.model.HeaderCol> = [
+        hemotop.model.HeaderCol { text: "LONGHEADERC" },
+        hemotop.model.HeaderCol { text: "X" },
+    ]
+    let none: Vec<hemotop.model.ProcRowView> = []
+    draw_process_list(mut h, Rect { x: 0, y: 0, w: 10, h: 5 }, "T", true, hh, none, 1, 0, "")
+    // inner (1, 1, 8, 3): "LONGHEAD|X" clipped to "LONGHEAD".
+    assert glyph_at(h, 1, 1) == "L" && glyph_at(h, 8, 1) == "D"
+    assert h.cell_at(1, 1).fg == .Default && h.cell_at(1, 1).bg == .Reverse
+    assert glyph_at(h, 9, 1) == "│" && h.cell_at(9, 1).fg == .Default
+    // Bold title when requested.
+    assert glyph_at(h, 2, 0) == "T" && h.cell_at(2, 0).bold && h.cell_at(2, 0).fg == .Default
+    // No rows: no arrows, remaining inner rows blank.
+    assert glyph_at(h, 1, 2) == " " && h.cell_at(1, 2).bg == .Default
+    assert glyph_at(h, 8, 3) == " " && h.cell_at(8, 3).fg == .Default
+
+    // Selected row longer than inner_w clips without wrapping or padding outside.
+    let s = hemotop.canvas.Canvas.new(12, 4)
+    let sr: Vec<hemotop.model.ProcRowView> = [
+        hemotop.model.ProcRowView { text: "ABCDEFGHIJKLMNOPQRST", is_current_user: true, is_selected: true },
+    ]
+    draw_process_list(mut s, Rect { x: 0, y: 0, w: 12, h: 4 }, "", false, sample_header(), sr, 1, 1, "")
+    // inner (1, 1, 10, 2): header at y = 1, one data row at y = 2.
+    assert glyph_at(s, 1, 2) == "A" && glyph_at(s, 10, 2) == "J"
+    assert s.cell_at(10, 2).fg == .Default && s.cell_at(10, 2).bg == .Reverse
+    assert glyph_at(s, 11, 2) == "│" && s.cell_at(11, 2).fg == .Default
+    assert glyph_at(s, 0, 2) == "│"
+
+    // Exact fit: 2 rows in a data_height = 2 window -> no ▲ and no ▼.
+    let fit = hemotop.canvas.Canvas.new(20, 5)
+    let fr: Vec<hemotop.model.ProcRowView> = [
+        hemotop.model.ProcRowView { text: "row-one", is_current_user: true, is_selected: false },
+        hemotop.model.ProcRowView { text: "row-two", is_current_user: false, is_selected: false },
+    ]
+    draw_process_list(mut fit, Rect { x: 0, y: 0, w: 20, h: 5 }, "", false, sample_header(), fr, 1, 2, "")
+    // inner (1, 1, 18, 3): header y = 1, rows y = 2, 3.
+    assert glyph_at(fit, 1, 2) == "r" && fit.cell_at(1, 2).fg == .Default
+    assert glyph_at(fit, 1, 3) == "r" && fit.cell_at(1, 3).fg == .Dim
+    assert glyph_at(fit, 18, 2) == " " && fit.cell_at(18, 2).fg == .Default
+    assert glyph_at(fit, 18, 3) == " " && fit.cell_at(18, 3).fg == .Default
+
+    // Inner height 1 (rect height 3): header only, no arrows on the bottom border.
+    let flat = hemotop.canvas.Canvas.new(20, 4)
+    draw_process_list(mut flat, Rect { x: 0, y: 0, w: 20, h: 3 }, "", false, sample_header(), sample_rows_from(5), 5, 8, "")
+    assert glyph_at(flat, 3, 1) == "P" && flat.cell_at(3, 1).bg == .Reverse
+    assert glyph_at(flat, 18, 2) == "─" && flat.cell_at(18, 2).fg == .Default
+    assert glyph_at(flat, 0, 2) == "└" && glyph_at(flat, 19, 2) == "┘"
+    assert glyph_at(flat, 1, 3) == " "
+}
+
+test "widgets process list aligns unicode headers and selected rows by display columns" {
+    let zw = std.text.from_scalar(0x0301u32)
+    let c = hemotop.canvas.Canvas.new(20, 5)
+    let hh: Vec<hemotop.model.HeaderCol> = [
+        hemotop.model.HeaderCol { text: "A数${zw}B" },
+        hemotop.model.HeaderCol { text: "CMD" },
+    ]
+    // Selected row: "数A◌́B数据" = 5 display columns; old char_count counted the mark as column 6.
+    let rows: Vec<hemotop.model.ProcRowView> = [
+        hemotop.model.ProcRowView { text: "数A${zw}B数据", is_current_user: true, is_selected: true },
+    ]
+    draw_process_list(mut c, Rect { x: 0, y: 0, w: 20, h: 5 }, "", false, hh, rows, 1, 1, "")
+    // Header inner (1, 1, 18, 3): A ? B then '|' at col 4, then CMD at cols 5..7.
+    assert glyph_at(c, 1, 1) == "A" && glyph_at(c, 2, 1) == "?" && glyph_at(c, 3, 1) == "B"
+    assert glyph_at(c, 4, 1) == "|" && glyph_at(c, 5, 1) == "C" && glyph_at(c, 7, 1) == "D"
+    assert glyph_at(c, 8, 1) == " " && c.cell_at(8, 1).fg == .Default
+    // Row y = 2: ? A B ? ? across cols 1..5, then selected padding starts at col 6.
+    assert glyph_at(c, 1, 2) == "?" && glyph_at(c, 2, 2) == "A" && glyph_at(c, 3, 2) == "B"
+    assert glyph_at(c, 4, 2) == "?" && glyph_at(c, 5, 2) == "?"
+    for x: i32 in 1..19 {
+        let cell = c.cell_at(x, 2)
+        assert cell.fg == .Default && cell.bg == .Reverse
+    }
+    assert glyph_at(c, 19, 2) == "│" && c.cell_at(19, 2).fg == .Default
+    // Control characters in process names render as spaces, never terminal escapes.
+    let c1 = std.text.from_scalar(0x9bu32)
+    let bad: Vec<hemotop.model.ProcRowView> = [
+        hemotop.model.ProcRowView { text: "p\x1b[31mX\x07${c1}", is_current_user: true, is_selected: false },
+    ]
+    let e = hemotop.canvas.Canvas.new(20, 5)
+    draw_process_list(mut e, Rect { x: 0, y: 0, w: 20, h: 5 }, "P\x1b[2J", false, sample_header(), bad, 1, 1, "")
+    let s = hemotop.canvas.render_ansi(e).to_str()?
+    assert !s.contains("\x1b[31m") && !s.contains("\x1b[2J") && !s.contains("\x07") && !s.contains(c1)
+    // Row text "p ESC [ 3 1 m X BEL C1" -> all controls become spaces.
+    assert glyph_at(e, 1, 2) == "p" && glyph_at(e, 2, 2) == " "
+    assert glyph_at(e, 3, 2) == "[" && glyph_at(e, 7, 2) == "X"
+    assert glyph_at(e, 8, 2) == " " && glyph_at(e, 9, 2) == " "
+}
+
+test "widgets paragraph fast path trims edge spaces and keeps inner spacing" {
+    let c = hemotop.canvas.Canvas.new(16, 6)
+    let lines: Vec<str> = ["  hi  there  ", "  a  b  ", "   ", "", "tail"]
+    draw_paragraph(mut c, Rect { x: 0, y: 0, w: 16, h: 6 }, "", lines)
+    // inner (1, 1, 14, 4): rows 1..4 hold the first four lines; "tail" is clipped by height.
+    assert glyph_at(c, 1, 1) == "h" && glyph_at(c, 2, 1) == "i"
+    assert glyph_at(c, 3, 1) == " " && glyph_at(c, 4, 1) == " " && glyph_at(c, 5, 1) == "t"
+    assert glyph_at(c, 9, 1) == "e" && glyph_at(c, 10, 1) == " "
+    assert glyph_at(c, 1, 2) == "a" && glyph_at(c, 2, 2) == " " && glyph_at(c, 3, 2) == " " && glyph_at(c, 4, 2) == "b"
+    // All-space and empty lines consume rows but write no styled cells.
+    assert glyph_at(c, 1, 3) == " " && c.cell_at(1, 3).fg == .Default
+    assert glyph_at(c, 1, 4) == " " && c.cell_at(1, 4).fg == .Default
+    assert glyph_at(c, 1, 5) == "─"
+}
+
+test "sparkline gaps stay blank beside measured zeros" {
+    let c = hemotop.canvas.Canvas.new(5, 5)
+    let values: Vec<f64> = [-1.0, 0.0, 5.0]
+    draw_sparkline(mut c, Rect { x: 0, y: 0, w: 5, h: 5 }, "", "", values, 5.0)
+    assert glyph_at(c, 1, 3) == " "
+    assert glyph_at(c, 2, 3) == "─"
+    assert glyph_at(c, 3, 3) == "╯" && glyph_at(c, 3, 2) == "╭"
+}
+
+test "sparkline does not connect samples across a gap" {
+    let c = hemotop.canvas.Canvas.new(5, 5)
+    let values: Vec<f64> = [5.0, -1.0, 0.0]
+    draw_sparkline(mut c, Rect { x: 0, y: 0, w: 5, h: 5 }, "", "", values, 5.0)
+    assert glyph_at(c, 1, 2) == "─" && glyph_at(c, 1, 3) == " "
+    assert glyph_at(c, 2, 2) == " " && glyph_at(c, 2, 3) == " "
+    assert glyph_at(c, 3, 2) == " " && glyph_at(c, 3, 3) == "─"
+}
+
+test "sparkline with a single graph row stays flat" {
+    let c = hemotop.canvas.Canvas.new(5, 4)
+    let values: Vec<f64> = [0.0, 5.0, 2.0]
+    draw_sparkline(mut c, Rect { x: 0, y: 0, w: 5, h: 4 }, "", "", values, 5.0)
+    for x: i32 in 1..4 {
+        assert glyph_at(c, x, 2) == "─" && glyph_at(c, x, 1) == " "
+    }
+}
+
+test "empty process message is centered below the header and clipped to the panel" {
+    let c = hemotop.canvas.Canvas.new(32, 9)
+    let rows: Vec<hemotop.model.ProcRowView> = []
+    draw_process_list(mut c, Rect { x: 0, y: 0, w: 32, h: 8 }, "Processes", false, sample_header(), rows, 1, 0, "No matching processes")
+    assert glyph_at(c, 5, 4) == "N" && glyph_at(c, 25, 4) == "s"
+    assert c.cell_at(5, 4).fg == .Dim
+    assert c.cell_at(5, 1).bg == .Reverse
+    draw_process_list(mut c, Rect { x: 0, y: 0, w: 8, h: 4 }, "P", false, sample_header(), rows, 1, 0, "No matching processes")
+    assert glyph_at(c, 6, 2) == "…" && glyph_at(c, 7, 2) == "│"
+}

@@ -1,0 +1,728 @@
+/// Pure Layout #5 view construction. Shares the state namespace for read-only access
+/// to the current snapshot without exporting its internal fields.
+namespace hemotop.state
+
+const APP_NAME: str = "hemotop"
+const APP_VERSION: str = "v0.1.0"
+const HINT_MIN_WIDTH: i32 = 64
+const PROC_TITLE_DEFAULT: str = "Process List"
+const PROC_TITLE_FROZEN: str = " Process List [FROZEN] (f to resume) "
+const UNKNOWN_MODEL: str = "Unknown Model"
+/// Process-table available width cap (protects view building from hostile huge widths).
+const MAX_PROC_WIDTH: i32 = 4096
+/// Bytes in one GiB (1024^3).
+const BYTES_PER_GIB: u64 = 1073741824
+/// Process column labels for indexes 0..6 (PID, USER, MEM, CPU, GPU, TIME, CMD).
+const PROC_COL_LABELS: [str; 7] = ["PID", "USER", "MEM", "CPU", "GPU", "TIME", "CMD"]
+/// Fixed column widths for columns 0..5; CMD width is computed from the terminal width.
+const PROC_COL_WIDTHS: [i32; 6] = [5, 8, 6, 6, 6, 11]
+/// Thermal pressure labels for levels 0..4.
+const THERMAL_LABELS: [str; 5] = ["Nominal", "Moderate", "Heavy", "Trapping", "Sleeping"]
+
+@inline
+priv fn ane_on_off_label(util: f64) -> str {
+    if util > 0.0 { "ON" } else { "idle" }
+}
+
+@inline
+priv fn ane_powered_label(util: f64) -> str {
+    if util > 0.0 { "powered" } else { "idle" }
+}
+
+/// Non-compact mactop `aneGaugeTitle`. Powered/exclave tiers never latch bandwidth mode, so
+/// their labels take precedence over `ane_bw_mode`.
+priv fn ane_gauge_title(s: AppState) -> str {
+    let util = s.ane_util_pct
+    if !ane_uses_power_tier(s) {
+        if s.soc.ane_exclave {
+            return "ANE: ${ane_on_off_label(util)}"
+        }
+        if s.soc.ane_powered {
+            return "ANE ${ane_powered_label(util)}"
+        }
+    }
+    if s.ane_bw_mode {
+        return "ANE Usage: ~${hemotop.format.fmt_f0(util)}% @ ${hemotop.format.fmt_f2(s.soc.ane_bw_gb_s)} GB/s"
+    }
+    "ANE Usage: ${hemotop.format.fmt_f2(util)}% @ ${hemotop.format.fmt_f2(s.soc.ane_w)} W"
+}
+
+/// mactop `aneGaugeInnerLabel`: word label for power-state tiers, empty otherwise (gauge then
+/// falls back to its default `NN%` label).
+priv fn ane_gauge_inner_label(s: AppState) -> str {
+    if ane_uses_power_tier(s) {
+        return ""
+    }
+    if s.soc.ane_exclave {
+        return ane_on_off_label(s.ane_util_pct)
+    }
+    if s.soc.ane_powered {
+        return ane_powered_label(s.ane_util_pct)
+    }
+    ""
+}
+
+/// Column indexes: 0 PID, 1 USER, 2 MEM, 3 CPU, 4 GPU, 5 TIME, 6 CMD.
+priv fn column_label(col: i32) -> str {
+    if col >= 0 && col < 7 {
+        PROC_COL_LABELS[col.to_u64()]
+    } else {
+        "CMD"
+    }
+}
+
+/// Total CPU core count shared by the title, CPU gauge and model panel: `total_cores` when
+/// positive, otherwise the E+P+S sum. The sum is computed in i64 so hostile `StaticInfo`
+/// values near `i32.MAX` cannot trap on overflow; every summary reports the same number.
+priv fn total_cpu_cores(info: hemotop.model.StaticInfo) -> i64 {
+    if info.total_cores > 0 {
+        info.total_cores.to_i64()
+    } else {
+        info.e_cores.to_i64() + info.p_cores.to_i64() + info.s_cores.to_i64()
+    }
+}
+
+/// `" hemotop  •  <Model>  •  <cores> • <GPU> GPU • <RAM> GB "` with zero GPU/RAM parts omitted.
+priv fn main_title_left(s: AppState) -> str {
+    let model = if s.info.model_name.is_empty() {
+        UNKNOWN_MODEL
+    } else {
+        s.info.model_name
+    }
+    let e = s.info.e_cores
+    let p = s.info.p_cores
+    let sc = s.info.s_cores
+    let total = total_cpu_cores(s.info)
+    let breakdown = ""
+    if e > 0 {
+        breakdown.push("${e}E")
+    }
+    if p > 0 {
+        if !breakdown.is_empty() {
+            breakdown.push("+")
+        }
+        breakdown.push("${p}P")
+    }
+    if sc > 0 {
+        if !breakdown.is_empty() {
+            breakdown.push("+")
+        }
+        breakdown.push("${sc}S")
+    }
+    let cpu_str = "${total}C"
+    if !breakdown.is_empty() {
+        cpu_str.push(" (${breakdown})")
+    }
+    let gpu_str = ""
+    if s.info.gpu_cores > 0 {
+        gpu_str.push(" • ${s.info.gpu_cores} GPU")
+    }
+    let ram_str = ""
+    let ram_gb = s.info.total_mem_bytes / BYTES_PER_GIB
+    if ram_gb > 0 {
+        ram_str.push(" • ${ram_gb} GB")
+    }
+    " ${APP_NAME}  •  ${model}  •  ${cpu_str}${gpu_str}${ram_str} "
+}
+
+/// mactop `FormatCoreSummary`: `"(6E/4P/2S)"` with zero parts omitted, `""` when none.
+priv fn core_summary(e: i32, p: i32, sc: i32) -> str {
+    let body = ""
+    if e > 0 {
+        body.push("${e}E")
+    }
+    if p > 0 {
+        if !body.is_empty() {
+            body.push("/")
+        }
+        body.push("${p}P")
+    }
+    if sc > 0 {
+        if !body.is_empty() {
+            body.push("/")
+        }
+        body.push("${sc}S")
+    }
+    if body.is_empty() {
+        ""
+    } else {
+        "(${body})"
+    }
+}
+
+/// mactop `formatCPUFreq`: sticky non-zero cluster frequencies as `" @ E1.2/P4.5/S2.3 GHz"`.
+priv fn cpu_freq_str(s: AppState) -> str {
+    if !s.soc.ioreport_available {
+        return ""
+    }
+    if s.last_e_freq_mhz <= 0 && s.last_p_freq_mhz <= 0 && s.last_s_freq_mhz <= 0 {
+        return ""
+    }
+    let out = " @ "
+    let first = true
+    if s.last_e_freq_mhz > 0 {
+        out.push("E${hemotop.format.fmt_f1(s.last_e_freq_mhz.to_f64() / 1000.0)}")
+        first = false
+    }
+    if s.last_p_freq_mhz > 0 {
+        if !first {
+            out.push("/")
+        }
+        out.push("P${hemotop.format.fmt_f1(s.last_p_freq_mhz.to_f64() / 1000.0)}")
+        first = false
+    }
+    if s.last_s_freq_mhz > 0 {
+        if !first {
+            out.push("/")
+        }
+        out.push("S${hemotop.format.fmt_f1(s.last_s_freq_mhz.to_f64() / 1000.0)}")
+    }
+    out.push(" GHz")
+    out
+}
+
+priv fn temp_text(value: f64) -> str {
+    if value > 0.0 { hemotop.format.format_temp(value) } else { "—" }
+}
+
+priv fn fits(text: str, width: i32) -> bool {
+    width > 0 && hemotop.canvas.draw_cols(text) <= width.to_i64()
+}
+
+/// Retain utilization and temperature when the full hardware summary will not fit.
+priv fn cpu_gauge_title(s: AppState, width: i32) -> str {
+    let summary = core_summary(s.info.e_cores, s.info.p_cores, s.info.s_cores)
+    let cores = "${total_cpu_cores(s.info)} Cores"
+    if !summary.is_empty() {
+        cores.push(" ${summary}")
+    }
+    let pct = if s.cpu_avg_pct < 0.0 { "—" } else { "${hemotop.format.fmt_f2(clamp_pct(s.cpu_avg_pct))}%" }
+    let freq = cpu_freq_str(s)
+    let temp = temp_text(s.soc.cpu_temp_c)
+    let full = "${cores} ${pct}${freq} (${temp})"
+    // Reserve room for 100.00% so the title stays compact as the first delta arrives.
+    let spare = 7 - hemotop.canvas.draw_cols(pct).to_i32()
+    if fits(full, width - spare) {
+        return full
+    }
+    let short = "CPU ${pct}${freq} (${temp})"
+    if fits(short, width) { short } else { "CPU ${pct} (${temp})" }
+}
+
+priv fn gpu_gauge_title(s: AppState, width: i32) -> str {
+    if !s.soc.ioreport_available && s.soc.gpu_temp_c <= 0.0 {
+        return "GPU Usage: —"
+    }
+    let pct = if s.soc.ioreport_available { "${clamp_pct(s.soc.gpu_active_pct).to_i32()}%" } else { "—" }
+    let freq = if s.soc.ioreport_available && s.soc.gpu_freq_mhz > 0 { " @ ${s.soc.gpu_freq_mhz} MHz" } else { "" }
+    let temp = temp_text(s.soc.gpu_temp_c)
+    let full = "GPU Usage: ${pct}${freq} (${temp})"
+    if fits(full, width) {
+        return full
+    }
+    let short = "GPU ${pct}${freq} (${temp})"
+    if fits(short, width) { short } else { "GPU ${pct} (${temp})" }
+}
+
+/// Keep each optional field intact, including its unit.
+priv fn memory_gauge_title(s: AppState, width: i32) -> str {
+    if s.mem.total_bytes == 0 {
+        return "Mem: —"
+    }
+    let gib = BYTES_PER_GIB.to_f64()
+    let used = hemotop.format.fmt_f2(s.mem.used_bytes.to_f64() / gib)
+    let total = hemotop.format.fmt_f2(s.mem.total_bytes.to_f64() / gib)
+    let title = "Mem: ${used} GB / ${total} GB"
+    if !fits(title, width) {
+        return "Mem: ${used}/${total} GB"
+    }
+    let swap_used = hemotop.format.fmt_f2(s.mem.swap_used_bytes.to_f64() / gib)
+    let swap_total = hemotop.format.fmt_f2(s.mem.swap_total_bytes.to_f64() / gib)
+    let swap = "${title} (Swap: ${swap_used}/${swap_total} GB)"
+    if !fits(swap, width) {
+        return title
+    }
+    let bandwidth = if s.soc.ioreport_available { "${hemotop.format.fmt_f1(s.soc.dram_bw_gb_s)} GB/s" } else { "—" }
+    let full = "${swap} BW: ${bandwidth}"
+    if fits(full, width) { full } else { swap }
+}
+
+priv fn memory_pct(s: AppState) -> i32 {
+    if s.mem.total_bytes == 0 {
+        0
+    } else {
+        let pct = s.mem.used_bytes.to_f64() / s.mem.total_bytes.to_f64() * 100.0
+        clamp_pct(pct).to_i32()
+    }
+}
+
+priv fn rate_text(bytes: f64) -> str {
+    if bytes < 0.0 { "—" } else { "${hemotop.format.format_bytes_auto(bytes)}/s" }
+}
+
+/// Keep the two rates together on small panels, even when both use long units.
+priv fn rate_pair(label: str, detail: str, a: str, first: f64, b: str, second: f64, width: i32) -> str {
+    let x = rate_text(first)
+    let y = rate_text(second)
+    let pair = "${a} ${x} ${b} ${y}"
+    if !detail.is_empty() {
+        let full = "${label} (${detail}): ${pair}"
+        if fits(full, width) {
+            return full
+        }
+    }
+    let short = "${label}: ${pair}"
+    if fits(short, width) { short } else { "${a}${x} ${b}${y}" }
+}
+
+/// Shorten a volume before it can wrap and push the next one out of the panel. Free space
+/// stays to the last.
+priv fn volume_line(v: hemotop.model.VolumeInfo, width: i32) -> str {
+    let used = hemotop.format.format_bytes_decimal(v.used_bytes.to_f64())
+    let total = hemotop.format.format_bytes_decimal(v.total_bytes.to_f64())
+    let free = "${hemotop.format.format_bytes_decimal(v.avail_bytes.to_f64())} free"
+    let usage = "${hemotop.format.truncate_ellipsis(v.name, 12)}: ${used}/${total}"
+    let full = "${usage} (${free})"
+    if fits(full, width) {
+        return full
+    }
+    if fits(usage, width) {
+        return usage
+    }
+    let room = width - 2 - free.len().to_i32()
+    "${hemotop.format.truncate_ellipsis(v.name, room)}: ${free}"
+}
+
+priv fn build_net_disk_lines(s: AppState, width: i32) -> Vec<str> {
+    let lines: Vec<str> = []
+    let link = hemotop.format.format_link_speed(s.eth_speed_mbps)
+    lines.push(rate_pair("Net", link, "↑", s.net_out_bps, "↓", s.net_in_bps, width))
+    lines.push(rate_pair("I/O", "", "R", s.disk_read_kbs * 1024.0, "W", s.disk_write_kbs * 1024.0, width))
+    let shown: i32 = 0
+    for v in s.volumes {
+        if shown >= 3 {
+            break
+        }
+        lines.push(volume_line(v, width))
+        shown += 1
+    }
+    lines
+}
+
+/// Collapse the cluster breakdown before it can push the GPU count below the panel.
+priv fn build_model_lines(s: AppState, height: i32) -> Vec<str> {
+    let lines: Vec<str> = []
+    let model = if s.info.model_name.is_empty() {
+        UNKNOWN_MODEL
+    } else {
+        s.info.model_name
+    }
+    lines.push("${model}")
+    let e = s.info.e_cores
+    let p = s.info.p_cores
+    let sc = s.info.s_cores
+    let total = total_cpu_cores(s.info)
+    let needed = 4 + (if e > 0 { 1 } else { 0 }) + (if sc > 0 { 1 } else { 0 })
+    if height < 4 {
+        lines.push("${total} Cores ${core_summary(e, p, sc)}")
+    } else {
+        lines.push("${total} Cores")
+        if height < needed {
+            lines.push(core_summary(e, p, sc))
+        } else {
+            if e > 0 {
+                lines.push("${e} E-Cores")
+            }
+            lines.push("${p} P-Cores")
+            if sc > 0 {
+                lines.push("${sc} S-Cores")
+            }
+        }
+    }
+    if s.info.gpu_cores > 0 {
+        lines.push("${s.info.gpu_cores} GPU Cores")
+    } else {
+        lines.push("? GPU Cores")
+    }
+    lines
+}
+
+/// Thermal pressure level -> English label (mactop getThermalStateLevel / thermalStateString).
+priv fn thermal_string(level: i32) -> str {
+    if level >= 0 && level < 5 {
+        THERMAL_LABELS[level.to_u64()]
+    } else {
+        "Unknown"
+    }
+}
+
+/// mactop `formatFanSummaryLine` (non-compact): readable tachometers only; one -> "Fan",
+/// multiple -> "Fans" joined by " / ".
+priv fn fan_summary_line(s: AppState) -> str {
+    let rpms = ""
+    let count: i32 = 0
+    if s.soc.fan_count >= 1 && s.soc.fan0_readable {
+        rpms.push("${s.soc.fan0_rpm}")
+        count += 1
+    }
+    if s.soc.fan_count >= 2 && s.soc.fan1_readable {
+        if count > 0 {
+            rpms.push(" / ")
+        }
+        rpms.push("${s.soc.fan1_rpm}")
+        count += 1
+    }
+    if count == 0 {
+        return if s.soc.fan_count > 0 { "Fan: —" } else { "" }
+    }
+    if count == 1 {
+        return "Fan: ${rpms} RPM"
+    }
+    "Fans: ${rpms} RPM"
+}
+
+priv fn watts_text(watts: f64) -> str {
+    if watts < 0.0 { "—" } else { "${hemotop.format.fmt_f2(watts)} W" }
+}
+
+/// The newest `width` samples, with the peak and average of the whole stored history. Scaling
+/// to the visible samples alone made an idle line jump to the top once a spike scrolled off.
+priv fn power_window(s: AppState, width: i32) -> (Vec<f64>, f64, f64) {
+    let n = s.power_history.len()
+    let count = std.num.min(n, std.num.max(0, width).to_u64())
+    let values = Vec.with_capacity<f64>(count)
+    let peak = -1.0
+    let sum = 0.0
+    let samples: u64 = 0
+    for i in 0..n {
+        let w = s.power_history[(s.power_next + i) % n]
+        if i >= n - count {
+            values.push(w)
+        }
+        if w >= 0.0 {
+            peak = std.f64.max(peak, w)
+            sum += w
+            samples += 1
+        }
+    }
+    let avg = if samples > 0 { sum / samples.to_f64() } else { -1.0 }
+    (values, peak, avg)
+}
+
+/// Preserve room for total power in a four-row panel by keeping each pair on one line. The
+/// narrowest panels shorten the labels to their initials.
+priv fn power_pair(left: str, a: f64, right: str, b: f64, width: i32) -> str {
+    let full = "${left}: ${watts_text(a)} | ${right}: ${watts_text(b)}"
+    if fits(full, width) {
+        return full
+    }
+    let first = if a < 0.0 { "—" } else { "${hemotop.format.fmt_f1(a)}W" }
+    let second = "${hemotop.format.fmt_f1(b)}W"
+    let short = "${left} ${first} ${right} ${second}"
+    if fits(short, width) { short } else { "${left[0..1]}${first} ${right[0..1]}${second}" }
+}
+
+/// Power Usage paragraph lines: CPU | GPU, ANE (or — in bandwidth mode) | DRAM, System,
+/// Total, Thermals, Uptime, plus optional Fan, Battery and Power Supply lines.
+priv fn build_power_lines(s: AppState, width: i32) -> Vec<str> {
+    let lines: Vec<str> = []
+    if s.soc.ioreport_available {
+        lines.push(power_pair("CPU", s.soc.cpu_w, "GPU", s.soc.gpu_w + s.soc.gpu_sram_w, width))
+        let ane = if s.ane_bw_mode { -1.0 } else { s.soc.ane_w }
+        lines.push(power_pair("ANE", ane, "DRAM", s.soc.dram_w, width))
+        lines.push("System: ${watts_text(s.system_extra_w)}")
+    } else {
+        lines.push("CPU: — | GPU: —")
+        lines.push("ANE: — | DRAM: —")
+        lines.push("System: —")
+    }
+    lines.push("Total: ${watts_text(current_watts(s))}")
+    let thermal = thermal_string(s.soc.thermal_level)
+    lines.push("Thermals: ${thermal}")
+    lines.push("Uptime: ${hemotop.format.format_time(s.mem.uptime_sec.to_f64())}")
+    let fan_line = fan_summary_line(s)
+    if !fan_line.is_empty() {
+        lines.push(fan_line)
+    }
+    if s.soc.has_battery {
+        let state_label = if s.soc.battery_charging {
+            "charging"
+        } else if s.soc.on_ac_power {
+            "AC"
+        } else {
+            "on battery"
+        }
+        let line = "Battery: ${s.soc.battery_pct}% (${state_label}"
+        if s.soc.battery_power_w != 0.0 {
+            line.push(", ${hemotop.format.fmt_f1(std.f64.abs(s.soc.battery_power_w))} W")
+        }
+        line.push(")")
+        lines.push(line)
+    }
+    if s.soc.adapter_watts > 0 {
+        let line = "Power Supply: ${s.soc.adapter_watts} W"
+        if !s.soc.power_source.is_empty() {
+            line.push(" (${s.soc.power_source})")
+        }
+        lines.push(line)
+    } else if !s.soc.power_source.is_empty() {
+        lines.push("Power Supply: ${s.soc.power_source}")
+    }
+    lines
+}
+
+/// The process panel width is independent of terminal height for nondegenerate grids.
+priv fn proc_panel_inner_w(term_w: i32) -> i32 {
+    let panel = hemotop.layout.layout5_rects(term_w, 3).process_list
+    std.num.clamp(panel.w - 2, 0, MAX_PROC_WIDTH)
+}
+
+/// Keep the active sort column visible. Reserve nine cells for command names when
+/// possible, then add columns by priority, retaining their original display order.
+priv fn proc_widths(term_w: i32, selected_col: i32) -> [i32; 7] {
+    let room = proc_panel_inner_w(term_w)
+    let widths: [i32; 7] = [0, 0, 0, 0, 0, 0, 0]
+    let priority: [i32; 7] = [selected_col, 3, 0, 2, 4, 1, 5]
+    for col in priority {
+        let i = col.to_u64()
+        if i < 6 && widths[i] == 0 {
+            let w = PROC_COL_WIDTHS[i]
+            if room >= w + 10 || col == selected_col && room >= w + 5 {
+                widths[i] = w
+                room -= w + 1
+            }
+        }
+    }
+    widths[6] = std.num.max(room, 0)
+    widths
+}
+
+priv fn build_header_cols_for(widths: [i32; 7], selected_col: i32, sort_reverse: bool) -> Vec<hemotop.model.HeaderCol> {
+    let cols = Vec.with_capacity<hemotop.model.HeaderCol>(7)
+    let i: i32 = 0
+    while i < 7 {
+        let width = widths[i.to_u64()]
+        if width > 0 {
+            let text = column_label(i)
+            if i == selected_col {
+                let ascending = i == 0 || i == 1 || i == 6
+                text.push(if ascending != sort_reverse { "↑" } else { "↓" })
+            }
+            let padded = if i == 1 || i == 6 {
+                hemotop.format.pad_right(text, width)
+            } else {
+                hemotop.format.pad_left(text, width)
+            }
+            cols.push(hemotop.model.HeaderCol { text: padded })
+        }
+        i += 1
+    }
+    cols
+}
+
+/// Only format fields that fit this frame. Permission failures leave GPU attribution intact.
+priv fn proc_row_text(p: hemotop.model.ProcEntry, widths: [i32; 7]) -> str {
+    let line = ""
+    let i: u64 = 0
+    while i < 6 {
+        let width = widths[i]
+        if width > 0 {
+            let text = if i == 0 {
+                "${p.pid}"
+            } else if i == 1 {
+                hemotop.format.truncate_ellipsis(p.user, width)
+            } else if i == 4 {
+                "${hemotop.format.fmt_f1(p.gpu_ms_per_s / 10.0)}%"
+            } else if !p.usage_available || (i == 3 && !p.cpu_rate_available) {
+                "—"
+            } else if i == 2 {
+                hemotop.format.format_mem_kib(p.mem_kib)
+            } else if i == 3 {
+                // A heavily threaded process can exceed 999.9%.
+                let pct = if p.cpu_pct >= 999.95 { hemotop.format.fmt_f0(p.cpu_pct) } else { hemotop.format.fmt_f1(p.cpu_pct) }
+                "${pct}%"
+            } else {
+                // From ten days on, the seconds no longer fit the column.
+                let time = hemotop.format.format_time(p.cpu_time_sec)
+                if time.len() > width.to_u64() { time[0..time.len() - 3].clone() } else { time }
+            }
+            if i == 1 {
+                line.push(hemotop.format.pad_right(text, width))
+            } else {
+                line.push(hemotop.format.pad_left(text, width))
+            }
+            line.push(" ")
+        }
+        i += 1
+    }
+    line.push(hemotop.format.truncate_ellipsis(p.command, widths[6]))
+    line
+}
+
+/// Formats the rows that fit on screen, starting at the 1-based `top_row`. Every row counts as
+/// the current user's when the session user is empty or `root`.
+priv fn build_proc_rows(s: AppState, indices: Vec<u64>, widths: [i32; 7], sel_row: i32, top_row: i32, data_h: i32) -> Vec<hemotop.model.ProcRowView> {
+    let first = (top_row - 1).to_u64()
+    let end = std.num.min(indices.len(), first + data_h.to_u64())
+    let rows = Vec.with_capacity<hemotop.model.ProcRowView>(end - first)
+    let cur = s.info.current_user
+    for i in first..end {
+        let p = s.procs[indices[i]]
+        rows.push(hemotop.model.ProcRowView {
+            text: proc_row_text(p, widths)
+            is_current_user: cur.is_empty() || cur == "root" || p.user == cur
+            is_selected: i + 1 == sel_row.to_u64()
+        })
+    }
+    rows
+}
+
+priv fn key_hint(s: AppState, term_w: i32) -> str {
+    if term_w < HINT_MIN_WIDTH {
+        return ""
+    }
+    if s.search_mode {
+        return " ↑/↓: Scroll | Enter: Apply | Backspace: Delete | Esc: Clear "
+    }
+    let search = if s.search_text.is_empty() { "/: Search" } else { "Esc: Clear" }
+    let freeze = if s.is_frozen { "Resume" } else { "Freeze" }
+    let sort = " ↑/↓: Scroll | ←/→: Sort"
+    let actions = " | ${search} | f: ${freeze} | q: Exit "
+    let full = "${sort} | Enter/Space: Reverse${actions}"
+    if fits(full, term_w - 2) { full } else { "${sort}${actions}" }
+}
+
+/// Search accepts ASCII only, so each byte in the query occupies one column.
+/// Drop optional text first, then scroll the query under the cursor.
+priv fn proc_title(s: AppState, width: i32) -> (str, bool) {
+    let status = if s.is_frozen { " [FROZEN] " } else { " " }
+    if !s.search_mode && s.search_text.is_empty() {
+        if s.procs.len() == 0 {
+            let unavailable = "${status}Process List · Unavailable "
+            return (if fits(unavailable, width) { unavailable } else { "${status}Unavailable " }, true)
+        }
+        if s.is_frozen {
+            return (if fits(PROC_TITLE_FROZEN, width) { PROC_TITLE_FROZEN } else { "${status}Process List " }, true)
+        }
+        return (PROC_TITLE_DEFAULT, false)
+    }
+    let label = if s.search_mode { "Search: " } else { "Filter: " }
+    let cursor = if s.search_mode { "_" } else { "" }
+    let prefix = "${status}${label}"
+    if s.procs.len() == 0 {
+        let unavailable = "${status}Unavailable · ${label}"
+        if fits(unavailable, width - 6) {
+            prefix = unavailable
+        }
+    }
+    if !fits(prefix, width - 3) {
+        prefix = if s.is_frozen && width >= 12 { "[FROZEN] " } else { "" }
+    }
+    let room = std.num.max(0, width - hemotop.canvas.draw_cols(prefix).to_i32() - cursor.len().to_i32()).to_u64()
+    let n = s.search_text.len()
+    if n <= room {
+        prefix.push(s.search_text)
+        prefix.push(cursor)
+        let clear = " (Esc to clear) "
+        if n + clear.len() <= room {
+            prefix.push(clear)
+        } else if n < room {
+            prefix.push(" ")
+        }
+        return (prefix, true)
+    }
+    let keep = room
+    if room > 2 {
+        prefix.push("…")
+        keep -= 1
+    }
+    prefix.push(s.search_text[n - keep..n])
+    prefix.push(cursor)
+    (prefix, true)
+}
+
+/// Process rows visible below the sticky header.
+pub fn proc_page_rows(term_w: i32, term_h: i32) -> i32 {
+    std.num.max(hemotop.layout.layout5_rects(term_w, term_h).process_list.h - 3, 0)
+}
+
+/// First visible row (1-based). The selection is centered so rows on both sides stay in view,
+/// except near the ends, where the first or last full page is shown.
+priv fn compute_top_row(selected_row: i32, n_procs: i32, data_h: i32) -> i32 {
+    if data_h <= 0 {
+        return 1
+    }
+    let last_top = std.num.max(1, n_procs - data_h + 1)
+    std.num.clamp(selected_row - data_h / 2, 1, last_top)
+}
+
+/// Builds the complete Layout #5 view model from current state and terminal dimensions.
+/// Pure: does not mutate state. `bottom_center` hint appears only when
+/// `term_w >= HINT_MIN_WIDTH` (64 columns).
+pub fn build_view(s: AppState, term_w: i32, term_h: i32) -> hemotop.model.Layout5View {
+    let indices = display_procs(s)
+    let n_procs = indices.len().to_i32()
+    let sel_row = std.num.clamp(s.selected_row, 0, n_procs)
+    let rects = hemotop.layout.layout5_rects(term_w, term_h)
+    let data_h = proc_page_rows(term_w, term_h)
+    let top_row = compute_top_row(sel_row, n_procs, data_h)
+    let widths = proc_widths(term_w, s.selected_col)
+    let rows = build_proc_rows(s, indices, widths, sel_row, top_row, data_h)
+    let header_cols = build_header_cols_for(widths, s.selected_col, s.sort_reverse)
+    let title_pair = proc_title(s, rects.process_list.w - 3)
+    let empty_message = if s.procs.len() == 0 {
+        "Process data unavailable"
+    } else if n_procs == 0 {
+        "No matching processes"
+    } else {
+        ""
+    }
+    let thermal = thermal_string(s.soc.thermal_level)
+    let gauge_width = rects.cpu_gauge.w - 3
+    let chart = rects.sparkline_group
+    let (values, peak, avg) = power_window(s, chart.w - 2)
+    let now = watts_text(current_watts(s))
+    let maximum = watts_text(peak)
+    let chart_title = "${now} Total (Max: ${maximum})"
+    if !fits(chart_title, chart.w - 3) {
+        chart_title = "${now} · Max ${maximum}"
+        if !fits(chart_title, chart.w - 3) {
+            chart_title = "${now} Total"
+        }
+    }
+    let main_title = main_title_left(s)
+    let version = " ${APP_VERSION} "
+    let version_fits = hemotop.canvas.draw_cols(main_title) + 4 + version.len().to_i64() <= term_w.to_i64()
+    hemotop.model.Layout5View {
+        main_title_left: main_title
+        main_title_right: if version_fits { version } else { "" }
+        main_bottom_center: key_hint(s, term_w)
+        cpu_label: if s.cpu_avg_pct < 0.0 { "—" } else { "" }
+        cpu_title: cpu_gauge_title(s, gauge_width)
+        cpu_pct: clamp_pct(s.cpu_avg_pct).to_i32()
+        gpu_label: if s.soc.ioreport_available { "" } else { "—" }
+        gpu_title: gpu_gauge_title(s, gauge_width)
+        gpu_pct: clamp_pct(s.soc.gpu_active_pct).to_i32()
+        ane_title: if s.soc.ioreport_available { ane_gauge_title(s) } else { "ANE Usage: —" }
+        ane_pct: clamp_pct(s.ane_util_pct).to_i32()
+        ane_label: if s.soc.ioreport_available { ane_gauge_inner_label(s) } else { "—" }
+        mem_label: if s.mem.total_bytes == 0 { "—" } else { "" }
+        mem_title: memory_gauge_title(s, gauge_width)
+        mem_pct: memory_pct(s)
+        net_disk_lines: build_net_disk_lines(s, rects.network_info.w - 2)
+        model_lines: build_model_lines(s, rects.model_text.h - 2)
+        power_lines: build_power_lines(s, rects.power_chart.w - 2)
+        spark_group_title: chart_title
+        spark_inner_title: "Avg: ${watts_text(avg)} | ${thermal}"
+        spark_values: move values
+        spark_max_val: std.f64.max(0.0, peak)
+        proc_title: title_pair.0
+        proc_title_bold: title_pair.1
+        proc_empty_message: empty_message
+        proc_header_cols: header_cols
+        proc_rows: rows
+        proc_top_row: top_row
+        proc_count: n_procs
+    }
+}
+

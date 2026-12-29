@@ -1,0 +1,362 @@
+/// Blood FFI wrapper over the read-only macOS bridge (`c/macos_bridge.h`).
+/// All C symbols are prefixed `hemotop_` (covered by `ffi.symbols: ["hemotop_*"]`).
+namespace hemotop.ffi
+
+// ---------------------------------------------------------------------------
+// C ABI mirrors (layouts match c/macos_bridge.h exactly).
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+priv struct StaticInfoC {
+    total_cores: i32 = 0
+    e_cores: i32 = 0
+    p_cores: i32 = 0
+    s_cores: i32 = 0
+    gpu_cores: i32 = 0
+    reserved: i32 = 0
+    total_mem_bytes: u64 = 0
+}
+
+@repr(C)
+priv struct SocSampleC {
+    gpu_active_pct: f64 = 0.0
+    cpu_w: f64 = 0.0
+    gpu_w: f64 = 0.0
+    gpu_sram_w: f64 = 0.0
+    ane_w: f64 = 0.0
+    dram_w: f64 = 0.0
+    system_w: f64 = 0.0
+    dram_bw_gb_s: f64 = 0.0
+    ane_bw_gb_s: f64 = 0.0
+    ane_active_pct: f64 = 0.0
+    cpu_temp_c: f64 = 0.0
+    gpu_temp_c: f64 = 0.0
+    battery_power_w: f64 = 0.0
+    e_freq_mhz: i32 = 0
+    p_freq_mhz: i32 = 0
+    s_freq_mhz: i32 = 0
+    gpu_freq_mhz: i32 = 0
+    ane_powered: i32 = 0
+    ane_exclave: i32 = 0
+    thermal_level: i32 = 0
+    fan_count: i32 = 0
+    fan0_rpm: i32 = 0
+    fan0_readable: i32 = 0
+    fan1_rpm: i32 = 0
+    fan1_readable: i32 = 0
+    has_battery: i32 = 0
+    battery_pct: i32 = 0
+    battery_charging: i32 = 0
+    on_ac_power: i32 = 0
+    adapter_watts: i32 = 0
+    dead_energy_counters: i32 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct MemSampleC {
+    total_bytes: u64 = 0
+    used_bytes: u64 = 0
+    swap_total_bytes: u64 = 0
+    swap_used_bytes: u64 = 0
+    uptime_sec: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct NetDiskSampleC {
+    net_in_bps: f64 = 0.0
+    net_out_bps: f64 = 0.0
+    disk_read_kbs: f64 = 0.0
+    disk_write_kbs: f64 = 0.0
+    eth_speed_mbps: i32 = 0
+    volume_count: i32 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct VolumeBytesC {
+    total_bytes: u64 = 0
+    used_bytes: u64 = 0
+    avail_bytes: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct ProcEntryC {
+    cpu_pct: f64 = 0.0
+    gpu_ms_per_s: f64 = 0.0
+    cpu_time_sec: f64 = 0.0
+    mem_kib: u64 = 0
+    pid: i32 = 0
+    usage_flags: i32 = 0
+}
+
+// ---------------------------------------------------------------------------
+// C bridge service.
+// ---------------------------------------------------------------------------
+
+pub extern service MacBridge {
+    fn init() -> i32 = "hemotop_init"
+    fn shutdown() = "hemotop_shutdown"
+
+    fn get_static_info(mut out: StaticInfoC) = "hemotop_get_static_info"
+    fn model_name() -> std.ffi.CStr = "hemotop_model_name"
+    fn current_user() -> std.ffi.CStr = "hemotop_current_user"
+
+    fn sample_soc(duration_ms: i32, mut out: SocSampleC) -> i32 = "hemotop_sample_soc"
+    fn power_source() -> std.ffi.CStr = "hemotop_power_source"
+
+    fn sample_cpu_avg_pct() -> f64 = "hemotop_sample_cpu_avg_pct"
+    fn sample_memory(mut out: MemSampleC) = "hemotop_sample_memory"
+    fn sample_net_disk(mut out: NetDiskSampleC) = "hemotop_sample_net_disk"
+    fn volume_name(idx: i32) -> std.ffi.CStr = "hemotop_volume_name"
+    fn volume_bytes(idx: i32, mut out: VolumeBytesC) = "hemotop_volume_bytes"
+
+    fn sample_processes(sys_gpu_pct: f64) -> i32 = "hemotop_sample_processes"
+    fn process_get(idx: i32, mut out: ProcEntryC) = "hemotop_process_get"
+    fn process_user(idx: i32) -> std.ffi.CStr = "hemotop_process_user"
+    fn process_command(idx: i32) -> std.ffi.CStr = "hemotop_process_command"
+    fn self_pid() -> i32 = "hemotop_self_pid"
+
+    fn tty_enter() -> i32 = "hemotop_tty_enter"
+    fn tty_leave() = "hemotop_tty_leave"
+    fn tty_size(mut cols: i32, mut rows: i32) -> i32 = "hemotop_tty_size"
+    fn tty_poll_event(timeout_ms: i32, mut arg: i32) -> i32 = "hemotop_tty_poll_event"
+    fn tty_write(data: [u8]) -> i32 = "hemotop_tty_write"
+    fn now_ms() -> i64 = "hemotop_now_ms"
+}
+
+/// Copies a C string into an owned Blood `str` ("" on malformed UTF-8).
+priv fn cstr_to_str(c: std.ffi.CStr) -> str {
+    c.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Public wrappers.
+// ---------------------------------------------------------------------------
+
+/// Initializes the macOS bridge (IOReport subscription, SMC, HID, signal
+/// handlers). Returns `true` when telemetry initialized.
+pub fn init() -> bool needs { MacBridge } {
+    MacBridge.init() != 0
+}
+
+/// Releases bridge resources and restores the terminal if raw mode is active.
+pub fn shutdown() needs { MacBridge } {
+    MacBridge.shutdown()
+}
+
+/// Queries static hardware and session info (model, core topology, GPU
+/// cores, RAM, current user).
+pub fn get_static_info() -> hemotop.model.StaticInfo needs { MacBridge } {
+    let c = StaticInfoC {}
+    MacBridge.get_static_info(mut c)
+    hemotop.model.StaticInfo {
+        model_name: cstr_to_str(MacBridge.model_name()),
+        total_cores: c.total_cores,
+        e_cores: c.e_cores,
+        p_cores: c.p_cores,
+        s_cores: c.s_cores,
+        gpu_cores: c.gpu_cores,
+        total_mem_bytes: c.total_mem_bytes,
+        current_user: cstr_to_str(MacBridge.current_user()),
+    }
+}
+
+/// Zero measures since the previous sample. A positive duration waits that long on a fresh baseline.
+pub fn sample_soc(duration_ms: i32) -> hemotop.model.SocSample needs { MacBridge } {
+    let c = SocSampleC {}
+    let sampled = MacBridge.sample_soc(duration_ms, mut c)
+    hemotop.model.SocSample {
+        ioreport_available: sampled != 0,
+        e_freq_mhz: c.e_freq_mhz,
+        p_freq_mhz: c.p_freq_mhz,
+        s_freq_mhz: c.s_freq_mhz,
+        gpu_active_pct: c.gpu_active_pct,
+        gpu_freq_mhz: c.gpu_freq_mhz,
+        cpu_w: c.cpu_w,
+        gpu_w: c.gpu_w,
+        gpu_sram_w: c.gpu_sram_w,
+        ane_w: c.ane_w,
+        dram_w: c.dram_w,
+        system_w: c.system_w,
+        dram_bw_gb_s: c.dram_bw_gb_s,
+        ane_bw_gb_s: c.ane_bw_gb_s,
+        ane_active_pct: c.ane_active_pct,
+        ane_powered: c.ane_powered != 0,
+        ane_exclave: c.ane_exclave != 0,
+        cpu_temp_c: c.cpu_temp_c,
+        gpu_temp_c: c.gpu_temp_c,
+        thermal_level: c.thermal_level,
+        fan_count: c.fan_count,
+        fan0_rpm: c.fan0_rpm,
+        fan0_readable: c.fan0_readable != 0,
+        fan1_rpm: c.fan1_rpm,
+        fan1_readable: c.fan1_readable != 0,
+        has_battery: c.has_battery != 0,
+        battery_pct: c.battery_pct,
+        battery_charging: c.battery_charging != 0,
+        on_ac_power: c.on_ac_power != 0,
+        battery_power_w: c.battery_power_w,
+        adapter_watts: c.adapter_watts,
+        power_source: cstr_to_str(MacBridge.power_source()),
+        dead_energy_counters: c.dead_energy_counters != 0,
+    }
+}
+
+/// Mean CPU usage across logical CPUs (0..100), or -1 without a valid delta.
+pub fn sample_cpu_avg_pct() -> f64 needs { MacBridge } {
+    MacBridge.sample_cpu_avg_pct()
+}
+
+/// Samples memory usage (Activity Monitor formula), swap, and uptime.
+pub fn sample_memory() -> hemotop.model.MemSample needs { MacBridge } {
+    let c = MemSampleC {}
+    MacBridge.sample_memory(mut c)
+    hemotop.model.MemSample {
+        total_bytes: c.total_bytes,
+        used_bytes: c.used_bytes,
+        swap_total_bytes: c.swap_total_bytes,
+        swap_used_bytes: c.swap_used_bytes,
+        uptime_sec: c.uptime_sec,
+    }
+}
+
+/// Samples network/disk rates, Ethernet link speed, and up to 3 volumes.
+pub fn sample_net_disk() -> hemotop.model.NetDiskSample needs { MacBridge } {
+    let c = NetDiskSampleC {}
+    MacBridge.sample_net_disk(mut c)
+    let vols: Vec<hemotop.model.VolumeInfo> = Vec.new()
+    let n: i32 = c.volume_count
+    if n > 0 {
+        let limit: i32 = if n > 3 { 3 } else { n }
+        let count: u64 = limit.to_u64()
+        let b = VolumeBytesC {}
+        for i in 0..count {
+            let idx: i32 = i.to_i32()
+            MacBridge.volume_bytes(idx, mut b)
+            vols.push(hemotop.model.VolumeInfo {
+                name: cstr_to_str(MacBridge.volume_name(idx)),
+                total_bytes: b.total_bytes,
+                used_bytes: b.used_bytes,
+                avail_bytes: b.avail_bytes,
+            })
+        }
+    }
+    hemotop.model.NetDiskSample {
+        net_in_bps: c.net_in_bps,
+        net_out_bps: c.net_out_bps,
+        disk_read_kbs: c.disk_read_kbs,
+        disk_write_kbs: c.disk_write_kbs,
+        eth_speed_mbps: c.eth_speed_mbps,
+        volumes: vols,
+    }
+}
+
+/// Samples all processes (read-only) in kernel order.
+pub fn sample_processes(sys_gpu_pct: f64) -> Vec<hemotop.model.ProcEntry> needs { MacBridge } {
+    let count: i32 = MacBridge.sample_processes(sys_gpu_pct)
+    let out: Vec<hemotop.model.ProcEntry> = Vec.new()
+    if count > 0 {
+        let n: u64 = count.to_u64()
+        let c = ProcEntryC {}
+        for i in 0..n {
+            let idx: i32 = i.to_i32()
+            MacBridge.process_get(idx, mut c)
+            out.push(hemotop.model.ProcEntry {
+                pid: c.pid,
+                usage_available: (c.usage_flags & 1) != 0,
+                cpu_rate_available: (c.usage_flags & 2) != 0,
+                user: cstr_to_str(MacBridge.process_user(idx)),
+                mem_kib: c.mem_kib,
+                cpu_pct: c.cpu_pct,
+                gpu_ms_per_s: c.gpu_ms_per_s,
+                cpu_time_sec: c.cpu_time_sec,
+                command: cstr_to_str(MacBridge.process_command(idx)),
+            })
+        }
+    }
+    out
+}
+
+/// Enters raw mode, alternate screen and hides the cursor.
+pub fn tty_enter() -> bool needs { MacBridge } {
+    MacBridge.tty_enter() != 0
+}
+
+/// Restores the terminal (termios, cursor, main screen). Idempotent.
+pub fn tty_leave() needs { MacBridge } {
+    MacBridge.tty_leave()
+}
+
+/// Returns terminal size as `(cols, rows)`; `(0, 0)` when unavailable.
+pub fn tty_size() -> (i32, i32) needs { MacBridge } {
+    let cols: i32 = 0
+    let rows: i32 = 0
+    let ok: i32 = MacBridge.tty_size(mut cols, mut rows)
+    if ok != 0 && cols > 0 && rows > 0 {
+        (cols, rows)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Returns terminal size or `(80, 24)` when `tty_size` fails.
+pub fn get_terminal_size_or_default() -> (i32, i32) needs { MacBridge } {
+    let sz = tty_size()
+    let w: i32 = sz.0
+    let h: i32 = sz.1
+    if w > 0 && h > 0 {
+        (w, h)
+    } else {
+        (80, 24)
+    }
+}
+
+// TTY poll event codes (must match HEMOTOP_TTY_EVENT_* in c/macos_bridge.h).
+priv const TTY_EVENT_QUIT: i32 = 1
+priv const TTY_EVENT_RESIZE: i32 = 2
+priv const TTY_EVENT_UP: i32 = 3
+priv const TTY_EVENT_DOWN: i32 = 4
+priv const TTY_EVENT_LEFT: i32 = 5
+priv const TTY_EVENT_RIGHT: i32 = 6
+priv const TTY_EVENT_HOME: i32 = 7
+priv const TTY_EVENT_END: i32 = 8
+priv const TTY_EVENT_ENTER: i32 = 9
+priv const TTY_EVENT_SPACE: i32 = 10
+priv const TTY_EVENT_BACKSPACE: i32 = 11
+priv const TTY_EVENT_ESCAPE: i32 = 12
+priv const TTY_EVENT_CHAR: i32 = 13
+priv const TTY_EVENT_PAGE_UP: i32 = 14
+priv const TTY_EVENT_PAGE_DOWN: i32 = 15
+
+/// Polls stdin for at most `timeout_ms` milliseconds and decodes one event.
+pub fn tty_poll_event(timeout_ms: i32) -> hemotop.model.TtyEvent needs { MacBridge } {
+    let arg: i32 = 0
+    let code: i32 = MacBridge.tty_poll_event(timeout_ms, mut arg)
+    match code {
+        TTY_EVENT_QUIT => .Quit,
+        TTY_EVENT_RESIZE => .Resize,
+        TTY_EVENT_UP => .Up,
+        TTY_EVENT_DOWN => .Down,
+        TTY_EVENT_LEFT => .Left,
+        TTY_EVENT_RIGHT => .Right,
+        TTY_EVENT_HOME => .Home,
+        TTY_EVENT_END => .End,
+        TTY_EVENT_ENTER => .Enter,
+        TTY_EVENT_SPACE => .Space,
+        TTY_EVENT_BACKSPACE => .Backspace,
+        TTY_EVENT_ESCAPE => .Escape,
+        TTY_EVENT_CHAR => .Char { ch: arg.to_u8() },
+        TTY_EVENT_PAGE_UP => .PageUp,
+        TTY_EVENT_PAGE_DOWN => .PageDown,
+        _ => .None,
+    }
+}
+
+/// Writes all bytes to stdout.
+pub fn tty_write(data: [u8]) -> bool needs { MacBridge } {
+    MacBridge.tty_write(data) != 0
+}
+
+/// Monotonic clock in milliseconds.
+pub fn now_ms() -> i64 needs { MacBridge } {
+    MacBridge.now_ms()
+}

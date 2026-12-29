@@ -1,0 +1,461 @@
+/// Pure-Blood widgets for mactop Layout #5 ("vertical"): blocks with mactop title offsets,
+/// gauges, wrapped paragraphs, sparkline groups and the sticky-header process list.
+///
+/// Everything draws in terminal colors (see `hemotop.canvas`).
+namespace hemotop.widgets
+
+// Unicode scalar code points for the fixed widget glyphs (written directly as u32 cells).
+const CP_BAR: u32 = 0x2500        // ─
+const CP_VBAR: u32 = 0x2502       // │
+const CP_TL_SQUARE: u32 = 0x250C  // ┌
+const CP_TR_SQUARE: u32 = 0x2510  // ┐
+const CP_BL_SQUARE: u32 = 0x2514  // └
+const CP_BR_SQUARE: u32 = 0x2518  // ┘
+const CP_TL_ROUND: u32 = 0x256D   // ╭
+const CP_TR_ROUND: u32 = 0x256E   // ╮
+const CP_BR_ROUND: u32 = 0x256F   // ╯
+const CP_BL_ROUND: u32 = 0x2570   // ╰
+const CP_PIPE: u32 = 0x7C         // |
+
+/// Integer cell rectangle: `(x, y)` is the top-left cell, `w`/`h` are cell counts.
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// The interior of `r` (border removed on all four sides), with negative extents clamped to 0.
+/// Mirrors gotui `Block.SetRect`: `Inner = (x+1, y+1, x+w-1, y+h-1)` in exclusive-edge terms.
+pub fn Rect.inner(r: Rect) -> Rect {
+    Rect {
+        x: r.x + 1,
+        y: r.y + 1,
+        w: std.num.max(r.w - 2, 0),
+        h: std.num.max(r.h - 2, 0),
+    }
+}
+
+/// Horizontal line of `len` cells starting at `(x, y)`.
+priv fn hline(mut c: hemotop.canvas.Canvas, x: i32, y: i32, len: i32, cp: u32) {
+    for i in 0..len {
+        c.set_cell_cp(x + i, y, cp, .Default, .Default, false)
+    }
+}
+
+/// Vertical line of `len` cells starting at `(x, y)`.
+priv fn vline(mut c: hemotop.canvas.Canvas, x: i32, y: i32, len: i32, cp: u32) {
+    for i in 0..len {
+        c.set_cell_cp(x, y + i, cp, .Default, .Default, false)
+    }
+}
+
+/// Draws a block outline: rounded (`╭╮╰╯─│`) for `mainBlock`, square (`┌┐└┘─│`)
+/// for every inner panel. Degenerate rects stay inside themselves: width 1 draws a vertical
+/// line, height 1 draws a horizontal line, and zero/negative extents draw nothing.
+pub fn draw_border(mut c: hemotop.canvas.Canvas, rect: Rect, rounded: bool) {
+    if rect.w <= 0 || rect.h <= 0 {
+        return
+    }
+    if rect.w == 1 {
+        vline(mut c, rect.x, rect.y, rect.h, CP_VBAR)
+        return
+    }
+    if rect.h == 1 {
+        hline(mut c, rect.x, rect.y, rect.w, CP_BAR)
+        return
+    }
+    let right = rect.x + rect.w - 1
+    let bottom = rect.y + rect.h - 1
+    let inner_w = rect.w - 2
+    let inner_h = rect.h - 2
+    hline(mut c, rect.x + 1, rect.y, inner_w, CP_BAR)
+    hline(mut c, rect.x + 1, bottom, inner_w, CP_BAR)
+    vline(mut c, rect.x, rect.y + 1, inner_h, CP_VBAR)
+    vline(mut c, right, rect.y + 1, inner_h, CP_VBAR)
+    let tl = if rounded { CP_TL_ROUND } else { CP_TL_SQUARE }
+    let tr = if rounded { CP_TR_ROUND } else { CP_TR_SQUARE }
+    let bl = if rounded { CP_BL_ROUND } else { CP_BL_SQUARE }
+    let br = if rounded { CP_BR_ROUND } else { CP_BR_SQUARE }
+    c.set_cell_cp(rect.x, rect.y, tl, .Default, .Default, false)
+    c.set_cell_cp(right, rect.y, tr, .Default, .Default, false)
+    c.set_cell_cp(rect.x, bottom, bl, .Default, .Default, false)
+    c.set_cell_cp(right, bottom, br, .Default, .Default, false)
+}
+
+/// Display columns of a title: zero-width marks are skipped, matching `Canvas.put_str`.
+priv fn title_cols(text: str) -> i64 {
+    hemotop.canvas.draw_cols(text)
+}
+
+/// Right-aligned title X: `max(Min.X + w - cols - 2, Min.X)`.
+priv fn title_right_x(rect: Rect, text: str) -> i32 {
+    let x: i64 = rect.x.to_i64() + rect.w.to_i64() - title_cols(text) - 2
+    std.num.max(x, rect.x.to_i64()).to_i32()
+}
+
+/// Centered title X: `Min.X + (w - cols) / 2`, clamped to `Min.X`.
+priv fn title_center_x(rect: Rect, text: str) -> i32 {
+    let x: i64 = rect.x.to_i64() + (rect.w.to_i64() - title_cols(text)) / 2
+    std.num.max(x, rect.x.to_i64()).to_i32()
+}
+
+/// Border slot where a title is drawn.
+@derive(Copy, Eq)
+priv enum TitleSlot {
+    TopLeft
+    TopRight
+    BottomCenter
+}
+
+/// Draws a title on the border at `slot`, clipped to `rect`. `TopLeft` preserves both
+/// top corners (`rect.w <= 3` is a no-op); the other slots follow mactop/gotui title offsets
+/// and clamp to `rect.x`, so at tiny widths a long title can overwrite border corners
+/// exactly as gotui's Block does.
+priv fn draw_title(mut c: hemotop.canvas.Canvas, rect: Rect, text: str, slot: TitleSlot, bold: bool) {
+    if text.is_empty() || rect.w <= 0 || rect.h <= 0 {
+        return
+    }
+    if slot == .TopLeft && rect.w <= 3 {
+        return
+    }
+    let y = if slot == .BottomCenter { rect.y + rect.h - 1 } else { rect.y }
+    let x = match slot {
+        .TopLeft => rect.x + 2
+        .TopRight => title_right_x(rect, text)
+        .BottomCenter => title_center_x(rect, text)
+    }
+    let clip_left = if slot == .TopLeft { rect.x + 1 } else { rect.x }
+    let clip_right = if slot == .TopLeft { rect.x + rect.w - 1 } else { rect.x + rect.w }
+    c.put_str_clipped(x, y, text, clip_left, clip_right, .Default, .Default, bold)
+}
+
+/// Top-left title on the top border at `rect.x + 2`, in terminal colors, preserving both corners.
+pub fn draw_title_top_left(mut c: hemotop.canvas.Canvas, rect: Rect, text: str, bold: bool) {
+    draw_title(mut c, rect, text, .TopLeft, bold)
+}
+
+/// Top-right title on the top border at `rect.x + rect.w - cols - 2` (clamped to `rect.x`).
+pub fn draw_title_top_right(mut c: hemotop.canvas.Canvas, rect: Rect, text: str, bold: bool) {
+    draw_title(mut c, rect, text, .TopRight, bold)
+}
+
+/// Bottom-center title on the bottom border at `rect.x + (w - cols) / 2` (clamped to `rect.x`).
+pub fn draw_title_bottom_center(mut c: hemotop.canvas.Canvas, rect: Rect, text: str, bold: bool) {
+    draw_title(mut c, rect, text, .BottomCenter, bold)
+}
+
+/// Block outline plus a top-left title: rounded (`rounded=true`) for `mainBlock`,
+/// square for every inner panel. Internal helper for the widget draw functions.
+priv fn draw_block(mut c: hemotop.canvas.Canvas, rect: Rect, rounded: bool, title: str, bold_title: bool) {
+    draw_border(mut c, rect, rounded)
+    draw_title(mut c, rect, title, .TopLeft, bold_title)
+}
+
+/// Draws a square block + title and returns its interior, or `.None` when the border
+/// leaves no drawable inner cell (the border and title are still drawn).
+priv fn begin_panel(mut c: hemotop.canvas.Canvas, rect: Rect, title: str, bold_title: bool) -> Option<Rect> {
+    draw_block(mut c, rect, false, title, bold_title)
+    let inner = rect.inner()
+    if inner.w <= 0 || inner.h <= 0 {
+        return .None
+    }
+    .Some(inner)
+}
+
+/// Square block + title + mactop gauge:
+///
+/// * `bar_width = (percent * inner_w) / 100` (integer division, clamped to `[0, inner_w]`);
+/// * every inner row is filled with space cells (`fg=Default, bg=Reverse`) on columns `[0, bar_width)`;
+/// * the label (`custom_label` when non-empty, otherwise the mactop default `"<percent>%"`) is
+///   centered by display columns at gotui's `x = inner.x + inner_w/2 - cols/2`,
+///   `y = inner.y + (inner_h-1)/2`; label cells over the filled bar get reverse video,
+///   the rest `Default` on `Default`. Zero-width marks are skipped and label cells are
+///   clipped to the inner rect so tiny panels never spill over their border.
+pub fn draw_gauge(mut c: hemotop.canvas.Canvas, rect: Rect, title: str, percent: i32, custom_label: str) {
+    draw_block(mut c, rect, false, title, false)
+    let inner = rect.inner()
+    let iw = inner.w.to_i64()
+    let raw = (percent.to_i64() * iw) / 100
+    let bar_width = std.num.clamp(raw, 0, iw).to_i32()
+    // At 80×24 the CPU panel has only two border rows. Use the existing
+    // bottom rule for the bar, leaving its title and both corners intact.
+    if rect.h == 2 {
+        for i: i32 in 0..bar_width {
+            c.set_cell_cp(inner.x + i, inner.y, CP_BAR, .Default, .Reverse, false)
+        }
+        return
+    }
+    if inner.w == 0 || inner.h == 0 {
+        return
+    }
+    for yy in inner.y..(inner.y + inner.h) {
+        if bar_width > 0 {
+            c.fill_row(inner.x, yy, bar_width, .Default, .Reverse, false)
+        }
+    }
+    let label = if custom_label.is_empty() { "${percent}%" } else { custom_label }
+    let label_x: i64 = inner.x.to_i64() + (inner.w / 2).to_i64() - (title_cols(label) / 2)
+    let label_y: i32 = inner.y + (inner.h - 1) / 2
+    let inner_left: i64 = inner.x.to_i64()
+    let inner_right: i64 = inner_left + iw
+    let bar_end: i64 = inner_left + bar_width.to_i64()
+    let cx: i64 = label_x
+    for ch: u32 in label.chars() {
+        if !hemotop.canvas.is_zero_width_scalar(ch) {
+            if cx >= inner_left && cx < inner_right {
+                if cx < bar_end {
+                    c.set_cell_cp(cx.to_i32(), label_y, ch, .Default, .Reverse, false)
+                } else {
+                    c.set_cell_cp(cx.to_i32(), label_y, ch, .Default, .Default, false)
+                }
+            }
+            cx += 1
+        }
+    }
+}
+
+/// Greedy word-wrap of one paragraph line to `width` display columns. Words longer than
+/// `width` are hard-split; spaces at a wrap point are dropped; an empty input line still
+/// pushes one empty row. Zero-width marks are skipped and every surviving scalar counts as
+/// one column, matching `Canvas.put_str`.
+priv fn wrap_line(line: str, width: u64, mut out: Vec<str>) {
+    if width == 0 {
+        return
+    }
+    let cur = ""
+    let cur_cols: u64 = 0
+    let pending: u64 = 0
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        if line.byte(i) == 32u8 {
+            pending += 1
+            i += 1
+        } else {
+            let start = i
+            while i < n && line.byte(i) != 32u8 {
+                i += 1
+            }
+            let word = line[start..i]
+            let wlen = hemotop.canvas.draw_cols(word).to_u64()
+            if wlen > 0 {
+                if cur_cols > 0 && cur_cols + pending + wlen <= width {
+                    for _s in 0..pending {
+                        std.text.push_scalar(mut cur, 32u32)
+                    }
+                    std.text.push(mut cur, word)
+                    cur_cols += pending + wlen
+                    pending = 0
+                } else {
+                    if cur_cols > 0 {
+                        out.push(move cur)
+                        cur = ""
+                        cur_cols = 0
+                    }
+                    pending = 0
+                    if wlen <= width {
+                        std.text.push(mut cur, word)
+                        cur_cols = wlen
+                    } else {
+                        let cols: u64 = 0
+                        let remaining = wlen
+                        for ch in word.chars() {
+                            if !hemotop.canvas.is_zero_width_scalar(ch) {
+                                std.text.push_scalar(mut cur, ch)
+                                cols += 1
+                                remaining -= 1
+                                if cols == width && remaining > 0 {
+                                    out.push(move cur)
+                                    cur = ""
+                                    cols = 0
+                                }
+                            }
+                        }
+                        cur_cols = cols
+                    }
+                }
+            }
+        }
+    }
+    out.push(move cur)
+}
+
+/// Square block + title, then each input line word-wrapped to the inner width,
+/// clipped to the inner height, in terminal colors (mactop `Paragraph` with `WrapText=true`).
+pub fn draw_paragraph(mut c: hemotop.canvas.Canvas, rect: Rect, title: str, lines: Vec<str>) {
+    let .Some(inner) = begin_panel(mut c, rect, title, false) else { return }
+    let width = inner.w.to_u64()
+    let clip_left = inner.x
+    let clip_right = inner.x + inner.w
+    let row: i32 = 0
+    let max_rows = inner.h
+    let li: u64 = 0
+    let nlines = lines.len()
+    while li < nlines && row < max_rows {
+        let line = lines[li]
+        // Fast path: a line that already fits `inner_w` display columns goes straight to the
+        // canvas with zero wrapping allocations. Greedy wrapping drops leading/trailing ASCII
+        // spaces, so trim those as byte offsets (space never occurs inside a multi-byte scalar).
+        if hemotop.canvas.draw_cols(line).to_u64() <= width {
+            let start: u64 = 0
+            let end = line.len()
+            while start < end && line.byte(start) == 32u8 {
+                start += 1
+            }
+            while end > start && line.byte(end - 1) == 32u8 {
+                end -= 1
+            }
+            if start < end {
+                c.put_str_clipped(inner.x, inner.y + row, line[start..end], clip_left, clip_right, .Default, .Default, false)
+            }
+            row += 1
+        } else {
+            let wrapped = Vec.with_capacity<str>(4)
+            wrap_line(line, width, mut wrapped)
+            let wi: u64 = 0
+            while wi < wrapped.len() && row < max_rows {
+                c.put_str(inner.x, inner.y + row, wrapped[wi], .Default, .Default, false)
+                row += 1
+                wi += 1
+            }
+        }
+        li += 1
+    }
+}
+
+/// Nearest line row for a sample, counted up from the bottom row: 0 is zero, `top` is
+/// `max_val`. Unavailable (negative) samples return -1.
+priv fn line_level(value: f64, max_val: f64, top: i32) -> i32 {
+    if value < 0.0 {
+        return -1
+    }
+    if max_val <= 0.0 {
+        return 0
+    }
+    std.num.clamp((value / max_val * top.to_f64() + 0.5).to_i32(), 0, top)
+}
+
+/// Square block + group title + one sparkline, drawn as a connected line:
+///
+/// * the first inner row holds `inner_title` (in terminal colors, clipped to the inner width);
+/// * the remaining `bar_height = inner_h - 1` rows plot the rightmost `inner_w` values of
+///   `values`, one row per step from zero (bottom row) to `max_val` (top row). A non-positive
+///   `max_val` puts every column on the bottom row. Fewer values than columns leave the
+///   trailing columns blank.
+/// * a change of level is drawn in the newer sample's column. The first column and the first
+///   sample after a gap have nothing to connect to, so they are plain `─`.
+///
+/// The line uses the border glyphs. Block glyphs do not fill the cell in terminals that add
+/// line spacing (Terminal.app), which split filled bars into stripes.
+pub fn draw_sparkline(mut c: hemotop.canvas.Canvas, rect: Rect, group_title: str, inner_title: str, values: Vec<f64>, max_val: f64) {
+    let .Some(inner) = begin_panel(mut c, rect, group_title, false) else { return }
+    let clip_left = inner.x
+    let clip_right = inner.x + inner.w
+    if !inner_title.is_empty() {
+        c.put_str_clipped(inner.x, inner.y, inner_title, clip_left, clip_right, .Default, .Default, false)
+    }
+    let bar_height = inner.h - 1
+    if bar_height <= 0 {
+        return
+    }
+    let n = values.len()
+    let width = inner.w.to_u64()
+    let start = if n > width { n - width } else { 0 }
+    let bottom = inner.y + inner.h - 1
+    let top = bar_height - 1
+    let prev: i32 = -1
+    let j: u64 = 0
+    while j < width && start + j < n {
+        // Unavailable samples are gaps, distinct from a measured zero.
+        let level = line_level(values[start + j], max_val, top)
+        let x = inner.x + j.to_i32()
+        if level >= 0 {
+            if prev < 0 || prev == level {
+                c.set_cell_cp(x, bottom - level, CP_BAR, .Default, .Default, false)
+            } else {
+                let rising = level > prev
+                let head = if rising { CP_TL_ROUND } else { CP_BL_ROUND }
+                let tail = if rising { CP_BR_ROUND } else { CP_TR_ROUND }
+                c.set_cell_cp(x, bottom - level, head, .Default, .Default, false)
+                c.set_cell_cp(x, bottom - prev, tail, .Default, .Default, false)
+                for k in (std.num.min(level, prev) + 1)..std.num.max(level, prev) {
+                    c.set_cell_cp(x, bottom - k, CP_VBAR, .Default, .Default, false)
+                }
+            }
+        }
+        prev = level
+        j += 1
+    }
+}
+
+/// Square block + title (bold when `bold_title`) + mactop `stickyHeaderList`:
+///
+/// * sticky header on the top inner row: each `HeaderCol.text` followed by a `|` separator
+///   between columns, reverse video, clipped to the inner width; advances by display
+///   columns (`hemotop.canvas.draw_cols`);
+/// * `rows` fill the remaining `inner_h - 1` inner rows, clipped to the inner width. They are
+///   the visible part of a list of `count` rows, starting at the 1-based `top_row`. A row with
+///   `is_selected` is reverse video and padded with reversed spaces
+///   across the full inner width; other rows are `Default` (current user) or `Dim` (other
+///   users) on the default background;
+/// * `▲` at `(inner_right - 1, inner_y + 1)` when scrolled (`top_row > 1`) and
+///   `▼` at `(inner_right - 1, inner_bottom - 1)` when more rows lie below the window.
+pub fn draw_process_list(mut c: hemotop.canvas.Canvas, rect: Rect, title: str, bold_title: bool, header_cols: Vec<hemotop.model.HeaderCol>, rows: Vec<hemotop.model.ProcRowView>, top_row: i32, count: i32, empty_message: str) {
+    let .Some(inner) = begin_panel(mut c, rect, title, bold_title) else { return }
+    let clip_left = inner.x
+    let clip_right = inner.x + inner.w
+    // Sticky header row.
+    let hx = inner.x
+    let hcount = header_cols.len()
+    let hi: u64 = 0
+    while hi < hcount && hx < clip_right {
+        let seg = header_cols[hi].text
+        c.put_str_clipped(hx, inner.y, seg, clip_left, clip_right, .Default, .Reverse, false)
+        hx += hemotop.canvas.draw_cols(seg).to_i32()
+        if hi + 1 < hcount && hx < clip_right {
+            c.set_cell_cp(hx, inner.y, CP_PIPE, .Default, .Reverse, false)
+            hx += 1
+        }
+        hi += 1
+    }
+    let data_height = inner.h - 1
+    if data_height <= 0 {
+        return
+    }
+    if rows.len() == 0 {
+        let message = hemotop.format.truncate_ellipsis(empty_message, inner.w)
+        let x = inner.x + (inner.w - hemotop.canvas.draw_cols(message).to_i32()) / 2
+        let y = inner.y + 1 + (data_height - 1) / 2
+        c.put_str_clipped(x, y, message, clip_left, clip_right, .Dim, .Default, false)
+        return
+    }
+    // Data rows below the sticky header.
+    let shown = std.num.min(rows.len().to_i32(), data_height)
+    for k in 0..shown {
+        let row = rows[k.to_u64()]
+        let y = inner.y + 1 + k
+        let fg: hemotop.canvas.Color = if row.is_selected || row.is_current_user {
+            .Default
+        } else {
+            .Dim
+        }
+        let bg: hemotop.canvas.Color = if row.is_selected { .Reverse } else { .Default }
+        c.put_str_clipped(inner.x, y, row.text, clip_left, clip_right, fg, bg, false)
+        if row.is_selected {
+            let used = hemotop.canvas.draw_cols(row.text).to_i32()
+            if used < inner.w {
+                c.fill_row(inner.x + used, y, inner.w - used, .Default, .Reverse, false)
+            }
+        }
+    }
+    // Scroll indicators over the last inner column.
+    let arrow_x = clip_right - 1
+    if top_row > 1 {
+        c.set_cell(arrow_x, inner.y + 1, "▲", .Default, .Default, false)
+    }
+    if top_row - 1 + shown < count {
+        c.set_cell(arrow_x, inner.y + inner.h - 1, "▼", .Default, .Default, false)
+    }
+}

@@ -1,0 +1,257 @@
+namespace hemotop.format
+
+// Pure formatting helpers for hemotop (zero FFI).
+// Every float formatter is total: NaN, infinities and negative zero are sanitized so the
+// output never contains `NaN`, `inf`, `-0.0` or scientific notation.
+
+/// Number of KiB in one MiB (1024).
+const KIB_PER_MIB: u64 = 1024
+/// Number of KiB in one GiB (1024^2).
+const KIB_PER_GIB: u64 = 1048576
+/// Largest duration in seconds rendered by `format_time` (~3170 years), keeping day/hour/
+/// minute/second fields bounded for huge finite floats.
+const MAX_TIME_SECONDS: i64 = 99_999_999_999
+/// Byte scale suffixes indexed by scale 0..4.
+const BYTE_UNITS: [str; 5] = ["B", "KB", "MB", "GB", "TB"]
+
+/// Normalizes non-finite floats to `0.0` and negative zero to positive zero.
+@inline
+priv fn clean(v: f64) -> f64 {
+    if !std.f64.is_finite(v) {
+        0.0
+    } else if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+/// Shared fixed-decimal formatter: sanitizes non-finite inputs and drops the minus sign when
+/// rounding lands on zero, so e.g. `-0.0001` with two decimals renders as `0.00`, never `-0.00`.
+priv fn fmt_fixed(v: f64, decimals: u64) -> str {
+    let text = std.text.fmt_f64_fixed(clean(v), decimals)
+    if text.is_empty() || text.byte(0) != '-' {
+        return text
+    }
+    let i: u64 = 1
+    while i < text.len() {
+        let c = text.byte(i)
+        if c != '0' && c != '.' {
+            return text
+        }
+        i += 1
+    }
+    std.text.fmt_f64_fixed(0.0, decimals)
+}
+
+/// Formats `v` with exactly one decimal digit, rounding half away from zero.
+/// Non-finite inputs format as `0.0`; output never uses scientific notation or `-0.0`.
+@inline
+pub fn fmt_f1(v: f64) -> str {
+    fmt_fixed(v, 1)
+}
+
+/// Formats `v` with exactly two decimal digits, rounding half away from zero.
+/// Non-finite inputs format as `0.00`; output never uses scientific notation or `-0.00`.
+@inline
+pub fn fmt_f2(v: f64) -> str {
+    fmt_fixed(v, 2)
+}
+
+/// Formats `v` as a rounded integer (no decimal point), rounding half away from zero.
+/// Non-finite inputs format as `0`; output never uses scientific notation or `-0`.
+@inline
+pub fn fmt_f0(v: f64) -> str {
+    fmt_fixed(v, 0)
+}
+
+/// Formats a Celsius temperature as a rounded integer followed by U+00B0 and `C`, e.g. `34°C`.
+/// NaN and infinities sanitize to `0°C`; callers omit non-positive readings before formatting.
+pub fn format_temp(celsius: f64) -> str {
+    let rounded = std.f64.round(clean(celsius)).to_i64()
+    "${rounded}°C"
+}
+
+/// Zero-pads a non-negative integer below 100 to two digits (`0` -> `00`, `7` -> `07`).
+priv fn two_digits(n: i64) -> str {
+    if n < 10 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+/// Formats a duration in seconds exactly like mactop's `formatTime`:
+/// - days > 0: `%dd%02dh%02dm%02ds`
+/// - hours > 0: `%dh%02dm%02ds`
+/// - otherwise: `%dm%02ds`
+/// Seconds are truncated toward zero; non-finite, non-positive and huge inputs clamp to
+/// `[0, MAX_TIME_SECONDS]` so `+Inf` renders as `0m00s` and finite overflow stays bounded.
+pub fn format_time(seconds: f64) -> str {
+    let total = if std.f64.is_finite(seconds) && seconds > 0.0 {
+        std.num.min(seconds.to_i64(), MAX_TIME_SECONDS)
+    } else {
+        0
+    }
+    let days = total / 86400
+    let hours = (total / 3600) % 24
+    let minutes = (total / 60) % 60
+    let secs = total % 60
+    if days > 0 {
+        "${days}d${two_digits(hours)}h${two_digits(minutes)}m${two_digits(secs)}s"
+    } else if hours > 0 {
+        "${hours}h${two_digits(minutes)}m${two_digits(secs)}s"
+    } else {
+        "${minutes}m${two_digits(secs)}s"
+    }
+}
+
+/// Unit suffix for byte scale index 0..4 (B, KB, MB, GB, TB), clamped to the table bounds.
+priv fn bytes_unit(i: i32) -> str {
+    BYTE_UNITS[std.num.clamp(i, 0, 4).to_u64()]
+}
+
+/// Shared mactop `formatBytes(..., "auto")` loop: threshold 1000, configurable divisor,
+/// one decimal digit and units B/KB/MB/GB/TB. Non-finite inputs format as `0.0B`.
+priv fn format_bytes_scaled(bytes: f64, divisor: f64) -> str {
+    let value = clean(bytes)
+    let i: i32 = 0
+    while value >= 1000.0 && i < 4 {
+        value = value / divisor
+        i += 1
+    }
+    "${fmt_f1(value)}${bytes_unit(i)}"
+}
+
+/// Binary (1024-divisor) byte rate/size formatter with threshold 1000, matching mactop
+/// `formatBytes(val, "auto")` for network and disk rates: `0.0B`, `976.6KB`, `1.0MB`, ...
+pub fn format_bytes_auto(bytes: f64) -> str {
+    format_bytes_scaled(bytes, 1024.0)
+}
+
+/// Decimal (1000-divisor) byte formatter with threshold 1000, matching mactop
+/// `formatBytesDecimal` for disk volumes: `0.0B`, `1.5KB`, `1.0GB`, ...
+pub fn format_bytes_decimal(bytes: f64) -> str {
+    format_bytes_scaled(bytes, 1000.0)
+}
+
+/// Formats a process memory KiB count the way Activity Monitor displays "Memory":
+/// >= 1024^2 KiB -> `%.1fG`, >= 1024 -> `%dM`, else `%dK`.
+pub fn format_mem_kib(kib: u64) -> str {
+    if kib >= KIB_PER_GIB {
+        "${fmt_f1(kib.to_f64() / KIB_PER_GIB.to_f64())}G"
+    } else if kib >= KIB_PER_MIB {
+        "${kib / KIB_PER_MIB}M"
+    } else {
+        "${kib}K"
+    }
+}
+
+/// Formats a link speed in Mbps: `-1` means an active Wi-Fi link -> `"Wi-Fi"`.
+/// Otherwise exactly like mactop's `FormatLinkSpeed`:
+/// >= 10000 -> `%.0fGbE`; >= 1000 -> `%dGbE` when divisible by 1000 else `%.1fGbE`;
+/// > 0 -> `%dMbps`; otherwise `""`.
+pub fn format_link_speed(mbps: i32) -> str {
+    if mbps == -1 {
+        return "Wi-Fi"
+    }
+    if mbps >= 10000 {
+        "${fmt_f0(mbps.to_f64() / 1000.0)}GbE"
+    } else if mbps >= 1000 {
+        if mbps % 1000 == 0 {
+            "${mbps / 1000}GbE"
+        } else {
+            "${fmt_f1(mbps.to_f64() / 1000.0)}GbE"
+        }
+    } else if mbps > 0 {
+        "${mbps}Mbps"
+    } else {
+        ""
+    }
+}
+
+/// Account for scalars the canvas skips when using scalar-counted padding.
+@inline
+priv fn pad(s: str, width: i32, start: bool) -> str {
+    let w = if width > 0 { width.to_u64() } else { 0u64 }
+    if !std.bytes.is_ascii(s) {
+        w += std.text.char_count(s) - hemotop.canvas.draw_cols(s).to_u64()
+    }
+    let out = std.text.with_capacity(s.len() + w)
+    if start {
+        std.text.push_pad_start(mut out, s, w, std.text.Char(32))
+    } else {
+        std.text.push_pad_end(mut out, s, w, std.text.Char(32))
+    }
+    out
+}
+
+/// Right-aligns `s` in `width` canvas columns by prepending spaces.
+/// Strings already at least `width` columns wide are returned unchanged.
+@inline
+pub fn pad_left(s: str, width: i32) -> str {
+    pad(s, width, true)
+}
+
+/// Left-aligns `s` in `width` canvas columns by appending spaces.
+/// Strings already at least `width` columns wide are returned unchanged.
+@inline
+pub fn pad_right(s: str, width: i32) -> str {
+    pad(s, width, false)
+}
+
+/// Truncates to at most `max_cols` canvas columns. The last column becomes `…` when text is
+/// dropped, unless only one column is available.
+pub fn truncate_ellipsis(s: str, max_cols: i32) -> str {
+    if max_cols <= 0 {
+        return ""
+    }
+    let limit = max_cols.to_u64()
+    if hemotop.canvas.draw_cols(s).to_u64() <= limit {
+        return s.clone()
+    }
+    let keep = if limit > 1 { limit - 1 } else { limit }
+    let out = std.text.with_capacity(s.len())
+    let taken = 0u64
+    for c: u32 in s.chars() {
+        if taken >= keep {
+            break
+        }
+        std.text.push_scalar(mut out, c)
+        if !hemotop.canvas.is_zero_width_scalar(c) {
+            taken += 1
+        }
+    }
+    if keep < limit {
+        out.push("…")
+    }
+    out
+}
+
+@inline
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Byte order with ASCII `A`..`Z` folded to lowercase, without allocating.
+pub fn cmp_ci(a: str, b: str) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let ord = lower_ascii(a.byte(i)).cmp(lower_ascii(b.byte(i)))
+        if !(ord is .Equal) {
+            return ord
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+/// ASCII case-insensitive substring test (`needle.is_empty()` is always contained).
+/// Delegates to the zero-allocation stdlib `find_fold_from`; only ASCII `A`..`Z` fold.
+@inline
+pub fn contains_ci(haystack: str, needle: str) -> bool {
+    try {
+        std.text.find_fold_from(haystack, needle, 0)?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+}

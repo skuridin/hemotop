@@ -1,0 +1,184 @@
+/// Exact mactop Layout #5 ("vertical") renderer for hemotop: pure Blood, zero FFI.
+///
+/// Geometry reproduces `setVerticalLayoutGrid()` (mactop `internal/app/layout.go:267-287`)
+/// through gotui's `Grid.Draw` float64 ratio accumulation and truncation. Styling follows
+/// the terminal's default colors.
+namespace hemotop.layout
+
+/// Panel titles hardcoded by mactop's Layout #5 (they are not part of the view model).
+pub const TITLE_NETWORK: str = "Network & Disk"
+pub const TITLE_MODEL: str = "Apple Silicon"
+pub const TITLE_POWER: str = "Power Usage"
+
+/// Every panel rectangle of Layout #5, border cells included (`x`/`y` top-left, `w`/`h` extents).
+@derive(Eq)
+pub struct Layout5Rects {
+    pub main_block: hemotop.widgets.Rect
+    pub cpu_gauge: hemotop.widgets.Rect
+    pub gpu_gauge: hemotop.widgets.Rect
+    pub ane_gauge: hemotop.widgets.Rect
+    pub memory_gauge: hemotop.widgets.Rect
+    pub network_info: hemotop.widgets.Rect
+    pub model_text: hemotop.widgets.Rect
+    pub process_list: hemotop.widgets.Rect
+    pub power_chart: hemotop.widgets.Rect
+    pub sparkline_group: hemotop.widgets.Rect
+}
+
+priv fn rect(x: i32, y: i32, w: i32, h: i32) -> hemotop.widgets.Rect {
+    hemotop.widgets.Rect { x, y, w, h }
+}
+
+/// Degenerate layout: `main_block` plus every grid rect collapsed to `(1, 1, 0, 0)`.
+priv fn zero_rects(main_block: hemotop.widgets.Rect) -> Layout5Rects {
+    let zero = rect(1, 1, 0, 0)
+    Layout5Rects {
+        main_block,
+        cpu_gauge: zero,
+        gpu_gauge: zero,
+        ane_gauge: zero,
+        memory_gauge: zero,
+        network_info: zero,
+        model_text: zero,
+        process_list: zero,
+        power_chart: zero,
+        sparkline_group: zero,
+    }
+}
+
+/// Layout #5 rectangles for a `width x height` terminal.
+///
+/// `main_block` is `(0, 0, w, h)` (negative dimensions clamp to 0). The grid fills its inner
+/// `W = w-2` by `H = h-2` area. The left column takes 0.4 of the width and holds the four
+/// gauges, network and model panels. The right column holds the process list above the power
+/// chart and sparkline.
+///
+/// Each boundary is `1 + int(float64(size) * ratio)`, where `ratio` is the sum gotui
+/// `Grid.Draw` accumulates. Keep the float product: integer math puts the 0.7 boundary one
+/// column further right at some widths (92, 172, 182, ...).
+///
+/// When `w <= 2 || h <= 2` mactop renders no grid, so every grid rect is `(1, 1, 0, 0)`.
+pub fn layout5_rects(width: i32, height: i32) -> Layout5Rects {
+    let w = std.num.max(width, 0)
+    let h = std.num.max(height, 0)
+    let main_block = rect(0, 0, w, h)
+    if w <= 2 || h <= 2 {
+        // mactop draws only mainBlock at degenerate sizes (events.go:131-145).
+        return zero_rects(main_block)
+    }
+    let fw = (w - 2).to_f64()
+    let fh = (h - 2).to_f64()
+    let right = w - 1
+    let bottom = h - 1
+    let x_mid = 1 + (fw * 0.4).to_i32()
+    let x_spark = 1 + (fw * 0.7).to_i32()
+    let y_gpu = 1 + (fh * 0.125).to_i32()
+    let y_ane = 1 + (fh * 0.25).to_i32()
+    let y_mem = 1 + (fh * 0.375).to_i32()
+    let y_net = 1 + (fh * 0.5625).to_i32()
+    // The model panel, power chart and sparkline share this row.
+    let y_low = 1 + (fh * 0.75).to_i32()
+    let left_w = x_mid - 1
+    Layout5Rects {
+        main_block,
+        cpu_gauge: rect(1, 1, left_w, y_gpu - 1),
+        gpu_gauge: rect(1, y_gpu, left_w, y_ane - y_gpu),
+        ane_gauge: rect(1, y_ane, left_w, y_mem - y_ane),
+        memory_gauge: rect(1, y_mem, left_w, y_net - y_mem),
+        network_info: rect(1, y_net, left_w, y_low - y_net),
+        model_text: rect(1, y_low, left_w, bottom - y_low),
+        process_list: rect(x_mid, 1, right - x_mid, y_low - 1),
+        power_chart: rect(x_mid, y_low, x_spark - x_mid, bottom - y_low),
+        sparkline_group: rect(x_spark, y_low, right - x_spark, bottom - y_low),
+    }
+}
+
+/// Draws Layout #5 onto a fresh canvas of `width x height` cells.
+///
+/// * `mainBlock`: rounded border, `(0, 0, w, h)`, title slots top-left, top-right
+///   and bottom-center. `main_bottom_center` is drawn whenever it
+///   is non-empty; the width policy (hide below 64 columns) lives in the
+///   view builder (`hemotop.state.build_view`), not in this renderer;
+/// * when `w <= 2 || h <= 2` only the rounded `mainBlock` border is drawn (no grid, no titles,
+///   nothing can trap);
+/// * otherwise the nine grid panels are drawn in gotui `Grid.Items` order: cpu, gpu, ane,
+///   memory gauges, network paragraph, model paragraph, process list, power paragraph,
+///   sparkline group. Every panel has a square border on the default background.
+pub fn draw_layout5(view: hemotop.model.Layout5View, width: i32, height: i32) -> hemotop.canvas.Canvas {
+    let c = hemotop.canvas.Canvas.new(width, height)
+    draw_layout5_into(mut c, view)
+    c
+}
+
+/// Draws Layout #5 onto an existing canvas of `c.width x c.height` cells.
+///
+/// Precondition: `c` must already be blank (fresh from `Canvas.new` or cleared with
+/// `Canvas.clear`); this function draws over whatever is in `c` and does not clear stale
+/// cells. `Renderer.render` owns the persistent back buffer and clears it before calling.
+pub fn draw_layout5_into(mut c: hemotop.canvas.Canvas, view: hemotop.model.Layout5View) {
+    if c.width <= 0 || c.height <= 0 {
+        return
+    }
+    let rects = layout5_rects(c.width, c.height)
+    if c.width <= 2 || c.height <= 2 {
+        // Degenerate terminal: mactop renders only mainBlock. We draw just its rounded frame.
+        hemotop.widgets.draw_border(mut c, rects.main_block, true)
+        return
+    }
+    // Outer frame + titles (drawn over the border; caller controls empty vs populated slots).
+    hemotop.widgets.draw_border(mut c, rects.main_block, true)
+    hemotop.widgets.draw_title_top_left(mut c, rects.main_block, view.main_title_left, false)
+    hemotop.widgets.draw_title_top_right(mut c, rects.main_block, view.main_title_right, false)
+    hemotop.widgets.draw_title_bottom_center(mut c, rects.main_block, view.main_bottom_center, false)
+    // Grid items in gotui Items order (left column top to bottom, then right column).
+    hemotop.widgets.draw_gauge(mut c, rects.cpu_gauge, view.cpu_title, view.cpu_pct, view.cpu_label)
+    hemotop.widgets.draw_gauge(mut c, rects.gpu_gauge, view.gpu_title, view.gpu_pct, view.gpu_label)
+    hemotop.widgets.draw_gauge(mut c, rects.ane_gauge, view.ane_title, view.ane_pct, view.ane_label)
+    hemotop.widgets.draw_gauge(mut c, rects.memory_gauge, view.mem_title, view.mem_pct, view.mem_label)
+    hemotop.widgets.draw_paragraph(mut c, rects.network_info, TITLE_NETWORK, view.net_disk_lines)
+    hemotop.widgets.draw_paragraph(mut c, rects.model_text, TITLE_MODEL, view.model_lines)
+    hemotop.widgets.draw_process_list(mut c, rects.process_list, view.proc_title, view.proc_title_bold, view.proc_header_cols, view.proc_rows, view.proc_top_row, view.proc_count, view.proc_empty_message)
+    hemotop.widgets.draw_paragraph(mut c, rects.power_chart, TITLE_POWER, view.power_lines)
+    hemotop.widgets.draw_sparkline(mut c, rects.sparkline_group, view.spark_group_title, view.spark_inner_title, view.spark_values, view.spark_max_val)
+}
+
+/// Persistent double-buffered Layout #5 renderer: keeps front (last emitted) and back
+/// (next frame) canvases, reuses them across frames, and emits zero bytes when nothing changed.
+pub struct Renderer {
+    front: hemotop.canvas.Canvas
+    back: hemotop.canvas.Canvas
+    has_front: bool
+}
+
+/// Creates an empty renderer; the first `render` allocates the two canvases.
+pub fn Renderer.new() -> Renderer {
+    Renderer {
+        front: hemotop.canvas.Canvas.new(0, 0),
+        back: hemotop.canvas.Canvas.new(0, 0),
+        has_front: false,
+    }
+}
+
+/// Draws `view` into the persistent back buffer and returns the bytes to write:
+/// full frame on first frame/resize/degenerate sizes, otherwise a cell-level ANSI diff.
+pub fn Renderer.render(mut r: Renderer, view: hemotop.model.Layout5View, width: i32, height: i32) -> std.bytes.Bytes {
+    let w = std.num.max(width, 0)
+    let h = std.num.max(height, 0)
+    let resized = !r.has_front || r.front.width != w || r.front.height != h
+    if resized {
+        r.back = draw_layout5(view, w, h)
+        r.front = hemotop.canvas.Canvas.new(w, h)
+    } else {
+        hemotop.canvas.Canvas.clear(mut r.back)
+        draw_layout5_into(mut r.back, view)
+    }
+    // Degenerate sizes always repaint in full; zero-byte diffs are only valid for real grids.
+    let out = if resized || w <= 2 || h <= 2 {
+        hemotop.canvas.render_ansi(r.back)
+    } else {
+        hemotop.canvas.render_ansi_diff(r.front, r.back)
+    }
+    std.mem.swap(mut r.front, mut r.back)
+    r.has_front = true
+    out
+}

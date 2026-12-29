@@ -1,0 +1,241 @@
+/// Live integration and ABI tests for the macOS bridge (`ffi.blood`).
+namespace hemotop.ffi
+
+// Compile-time guard against ABI drift between the C structs in
+// c/macos_bridge.h and the @repr(C) mirrors in ffi.blood (sizes verified by
+// clang record layout; all align to 8 bytes).
+test "C ABI mirror sizes match macos_bridge.h" {
+    assert std.mem.size_of<StaticInfoC>() == 32
+    assert std.mem.size_of<SocSampleC>() == 176
+    assert std.mem.size_of<MemSampleC>() == 40
+    assert std.mem.size_of<NetDiskSampleC>() == 40
+    assert std.mem.size_of<VolumeBytesC>() == 24
+    assert std.mem.size_of<ProcEntryC>() == 40
+}
+
+// Hardware tests require unrestricted telemetry. The m6 subset additionally
+// records the expected topology and sensors of the reference desktop.
+@tag("hardware")
+@tag("m6")
+test "reference Apple M6 hardware and desktop sensors" {
+    provide { MacBridge } {
+        assert hemotop.ffi.init()
+        defer hemotop.ffi.shutdown()
+        let info = hemotop.ffi.get_static_info()
+        assert info.model_name == "Apple M6"
+        assert info.total_cores == 12
+        assert info.e_cores == 6
+        assert info.p_cores == 4
+        assert info.s_cores == 2
+        assert info.gpu_cores == 12
+        assert info.total_mem_bytes == 34359738368
+        let s = hemotop.ffi.sample_soc(200)
+        assert s.ioreport_available
+        assert s.cpu_temp_c > 10.0 && s.cpu_temp_c < 150.0
+        assert s.gpu_temp_c > 10.0 && s.gpu_temp_c < 150.0
+        assert s.cpu_w > 0.0 && s.cpu_w < 1000.0
+        assert s.system_w > 0.0 && s.system_w < 1000.0
+        assert s.fan_count == 1
+        assert s.fan0_readable && s.fan0_rpm > 0
+        assert !s.has_battery && s.on_ac_power
+        assert s.power_source == "AC Power"
+        assert !s.dead_energy_counters
+        let baseline = hemotop.ffi.sample_net_disk()
+        assert baseline.eth_speed_mbps > 0
+        let rates = hemotop.ffi.sample_net_disk()
+        assert rates.net_in_bps >= 0.0 && rates.net_out_bps >= 0.0
+        assert rates.disk_read_kbs >= 0.0 && rates.disk_write_kbs >= 0.0
+    }
+}
+
+@tag("hardware")
+test "soc telemetry honors consecutive sample windows" {
+    provide { MacBridge } {
+        assert hemotop.ffi.init()
+        defer hemotop.ffi.shutdown()
+        let t0 = hemotop.ffi.now_ms()
+        let s = hemotop.ffi.sample_soc(500)
+        let elapsed = hemotop.ffi.now_ms() - t0
+        assert s.ioreport_available
+        assert elapsed >= 490
+        assert s.e_freq_mhz > 0 && s.e_freq_mhz < 10000
+        assert s.p_freq_mhz >= 0 && s.p_freq_mhz < 10000
+        assert s.s_freq_mhz >= 0 && s.s_freq_mhz < 10000
+        assert s.gpu_freq_mhz >= 0 && s.gpu_freq_mhz < 10000
+        assert s.cpu_w >= 0.0 && s.cpu_w < 1000.0
+        assert s.gpu_w >= 0.0 && s.gpu_w < 1000.0
+        assert s.gpu_sram_w >= 0.0 && s.gpu_sram_w < 1000.0
+        assert s.ane_w >= 0.0 && s.ane_w < 1000.0
+        assert s.dram_w >= 0.0 && s.dram_w < 1000.0
+        assert s.system_w >= 0.0 && s.system_w < 1000.0
+        assert s.gpu_active_pct >= 0.0 && s.gpu_active_pct <= 100.0
+        assert s.ane_active_pct >= 0.0 && s.ane_active_pct <= 100.0
+        assert s.dram_bw_gb_s >= 0.0 && s.ane_bw_gb_s >= 0.0
+        // A second synchronous measurement must take a fresh baseline.
+        let t1 = hemotop.ffi.now_ms()
+        let s2 = hemotop.ffi.sample_soc(500)
+        assert s2.ioreport_available
+        assert hemotop.ffi.now_ms() - t1 >= 490
+        assert s2.e_freq_mhz > 0 && s2.e_freq_mhz < 10000
+    }
+}
+
+test "CPU usage is live and every SoC sample starts the next window" {
+    provide { MacBridge } {
+        assert hemotop.ffi.init()
+        defer hemotop.ffi.shutdown()
+        let a = hemotop.ffi.sample_cpu_avg_pct()
+        assert a == -1.0
+        let seed = hemotop.ffi.sample_soc(50)
+        let start = hemotop.ffi.now_ms()
+        let spin: u64 = 0
+        // Use the production cadence. Shorter windows can return identical Mach counters.
+        while hemotop.ffi.now_ms() - start < 1000 {
+            spin += 1
+        }
+        let sample = hemotop.ffi.sample_soc(0)
+        assert sample.ioreport_available == seed.ioreport_available
+        while hemotop.ffi.now_ms() - start < 1200 {
+            spin += 1
+        }
+        let next = hemotop.ffi.sample_soc(0)
+        assert next.ioreport_available == seed.ioreport_available
+        // This thread kept a core busy, so an available window must show CPU power.
+        assert !next.ioreport_available || next.cpu_w > 0.0
+        let b = hemotop.ffi.sample_cpu_avg_pct()
+        assert spin > 0
+        assert b > 0.0 && b <= 100.0
+    }
+}
+
+test "memory sample returns realistic used and total" {
+    provide { MacBridge } {
+        assert hemotop.ffi.init()
+        defer hemotop.ffi.shutdown()
+        let m = hemotop.ffi.sample_memory()
+        assert m.total_bytes == hemotop.ffi.get_static_info().total_mem_bytes
+        assert m.used_bytes > 0
+        assert m.used_bytes < m.total_bytes
+        assert m.uptime_sec > 0
+        assert m.swap_used_bytes <= m.swap_total_bytes
+    }
+}
+
+test "first network and disk rates are unavailable while volumes are populated" {
+    provide { MacBridge } {
+        assert hemotop.ffi.init()
+        defer hemotop.ffi.shutdown()
+        let nd = hemotop.ffi.sample_net_disk()
+        assert nd.eth_speed_mbps >= -1
+        assert nd.net_in_bps == -1.0 && nd.net_out_bps == -1.0
+        assert nd.disk_read_kbs == -1.0 && nd.disk_write_kbs == -1.0
+        assert nd.volumes.len() >= 1
+        assert nd.volumes.len() <= 3
+        assert nd.volumes[0].name == "Mac HD"
+        assert nd.volumes[0].total_bytes > 0
+        assert nd.volumes[0].used_bytes > 0
+        assert nd.volumes[0].used_bytes <= nd.volumes[0].total_bytes
+        assert nd.volumes[0].avail_bytes <= nd.volumes[0].total_bytes
+        // Address records before the first physical interface must not end the scan.
+        let rates = hemotop.ffi.sample_net_disk()
+        if nd.eth_speed_mbps != 0 {
+            assert rates.net_in_bps >= 0.0 && rates.net_out_bps >= 0.0
+        }
+    }
+}
+
+@tag("hardware")
+test "process sample returns live processes including self" {
+    provide { MacBridge } {
+        assert hemotop.ffi.init()
+        defer hemotop.ffi.shutdown()
+        let pid = MacBridge.self_pid()
+        assert pid > 0
+        let first = hemotop.ffi.sample_processes(0.0)
+        // Every process is listed, including this one before it has a CPU delta.
+        let listed: bool = false
+        for p in first {
+            if p.pid == pid {
+                listed = true
+            }
+        }
+        assert listed
+        let start = hemotop.ffi.now_ms()
+        let spin: u64 = 0
+        while hemotop.ffi.now_ms() - start < 60 {
+            spin += 1
+        }
+        let second = hemotop.ffi.sample_processes(0.0)
+        assert spin > 0
+        assert second.len() > 0
+        let found: bool = false
+        for p in second {
+            if p.pid == pid {
+                found = true
+                assert p.usage_available && p.cpu_rate_available
+                assert p.mem_kib > 0
+                assert p.command.len() > 0
+                assert p.cpu_pct >= 0.0
+                assert p.user.len() > 0
+            }
+        }
+        assert found
+    }
+}
+
+test "terminal helpers and clock" {
+    provide { MacBridge } {
+        assert hemotop.ffi.init()
+        defer hemotop.ffi.shutdown()
+        let a = hemotop.ffi.now_ms()
+        let b = hemotop.ffi.now_ms()
+        assert b >= a
+        let sz = hemotop.ffi.tty_size()
+        let dflt = hemotop.ffi.get_terminal_size_or_default()
+        let w: i32 = sz.0
+        let h: i32 = sz.1
+        if w > 0 && h > 0 {
+            assert dflt.0 == w && dflt.1 == h
+        } else {
+            assert dflt.0 == 80 && dflt.1 == 24
+        }
+        assert hemotop.ffi.tty_write(b"")
+    }
+}
+
+test "shutdown and re-init lifecycle" {
+    provide { MacBridge } {
+        assert hemotop.ffi.init()
+        defer hemotop.ffi.shutdown()
+        let before = hemotop.ffi.get_static_info()
+        assert before.total_cores > 0 && before.total_mem_bytes > 0
+        assert !before.model_name.is_empty() && !before.current_user.is_empty()
+        assert hemotop.ffi.sample_cpu_avg_pct() == -1.0
+        let nd = hemotop.ffi.sample_net_disk()
+        assert nd.disk_read_kbs == -1.0
+        for p in hemotop.ffi.sample_processes(0.0) {
+            assert !p.cpu_rate_available
+        }
+        let first = hemotop.ffi.sample_soc(50)
+        hemotop.ffi.shutdown()
+        assert hemotop.ffi.init()
+        defer hemotop.ffi.shutdown()
+        let after = hemotop.ffi.get_static_info()
+        assert after.model_name == before.model_name
+        assert after.total_cores == before.total_cores
+        assert after.total_mem_bytes == before.total_mem_bytes
+        assert hemotop.ffi.sample_cpu_avg_pct() == -1.0
+        let rates = hemotop.ffi.sample_net_disk()
+        assert rates.disk_read_kbs == -1.0 && rates.net_in_bps == -1.0
+        for p in hemotop.ffi.sample_processes(0.0) {
+            assert !p.cpu_rate_available
+        }
+        // No baseline may survive shutdown. Other sensors remain independent.
+        let s = hemotop.ffi.sample_soc(0)
+        assert !s.ioreport_available
+        assert s.cpu_w == 0.0 && s.gpu_w == 0.0
+        assert s.cpu_temp_c >= 0.0 && s.cpu_temp_c < 150.0
+        // The failed sample took a new baseline, so the next one recovers.
+        assert hemotop.ffi.sample_soc(0).ioreport_available == first.ioreport_available
+    }
+}

@@ -1,0 +1,468 @@
+/// Metric normalization, power history, process ordering and read-only input handling.
+namespace hemotop.state
+
+/// Sparkline ring-buffer width cap (protects `AppState.new` from hostile huge widths).
+const MAX_SPARKLINE_WIDTH: i32 = 4096
+/// Session-wide UI state. Owns the latest normalized metrics, ANE session latches, power
+/// sparkline history and read-only process-list interaction state. Scalar fields start at
+/// their documented defaults; `new` only fills `info` and sizes the sparkline buffer.
+pub struct AppState {
+    // Static hardware/session info captured at startup.
+    priv info: hemotop.model.StaticInfo
+    // Latest samples. `apply_soc` replaces values the view cannot show.
+    priv soc: hemotop.model.SocSample = hemotop.model.SocSample {}
+    priv mem: hemotop.model.MemSample = hemotop.model.MemSample {}
+    priv cpu_avg_pct: f64 = -1.0
+    priv total_w: f64 = 0.0
+    priv system_extra_w: f64 = 0.0
+    // Last non-zero cluster frequencies (MHz).
+    priv last_e_freq_mhz: i32 = 0
+    priv last_p_freq_mhz: i32 = 0
+    priv last_s_freq_mhz: i32 = 0
+    // ANE session state machine (aneUtilizationPercent / aneBWLabelMode).
+    priv ane_watts_seen: bool = false
+    priv ane_bw_mode_latched: bool = false
+    priv max_ane_bw_seen: f64 = 0.0
+    priv ane_util_pct: f64 = 0.0
+    priv ane_bw_mode: bool = false
+    // Raw watts in chronological order starting at power_next. Negative entries are gaps.
+    priv power_history: Vec<f64> = []
+    priv power_next: u64 = 0
+    // Network & disk sample.
+    priv net_in_bps: f64 = -1.0
+    priv net_out_bps: f64 = -1.0
+    priv disk_read_kbs: f64 = -1.0
+    priv disk_write_kbs: f64 = -1.0
+    priv eth_speed_mbps: i32 = 0
+    priv volumes: Vec<hemotop.model.VolumeInfo> = []
+    // Process list (strictly read-only).
+    priv procs: Vec<hemotop.model.ProcEntry> = []
+    priv search_text: str = ""
+    priv search_mode: bool = false
+    pub is_frozen: bool = false
+    priv selected_col: i32 = 3
+    priv sort_reverse: bool = false
+    priv selected_row: i32 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Scalar helpers
+// ---------------------------------------------------------------------------
+
+/// Non-finite floats become `0.0` (keeps NaN out of comparisons and formatters).
+@inline
+priv fn finite_or_zero(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0 }
+}
+
+/// Preserve measured zero separately from missing counter deltas.
+priv fn valid_rate_or_missing(v: f64) -> f64 {
+    if std.f64.is_finite(v) && v >= 0.0 { v } else { -1.0 }
+}
+
+/// Non-finite and non-positive floats become `0.0` (temperatures, positive rates).
+@inline
+priv fn finite_positive_or_zero(v: f64) -> f64 {
+    if std.f64.is_finite(v) && v > 0.0 { v } else { 0.0 }
+}
+
+/// mactop `plausiblePowerW`: NaN, infinities, negatives and values above 1000 W read as 0.
+@inline
+priv fn plausible_power(w: f64) -> f64 {
+    if !std.f64.is_finite(w) || w < 0.0 || w > 1000.0 { 0.0 } else { w }
+}
+
+/// Clamps a percentage to finite `[0, 100]`.
+@inline
+priv fn clamp_pct(v: f64) -> f64 {
+    if !std.f64.is_finite(v) {
+        0.0
+    } else {
+        std.f64.clamp(v, 0.0, 100.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ANE state machine (mactop aneUtilizationPercent / aneBWLabelMode / aneUsesPowerTier)
+// ---------------------------------------------------------------------------
+
+/// Full-tilt ANE wattage used for the power-based utilization estimate (mactop `aneMaxPowerW`).
+const ANE_MAX_POWER_W: f64 = 8.0
+/// Minimum adaptive bandwidth reference in GB/s (mactop `aneBWRefFloorGBs`).
+const ANE_BW_REF_FLOOR_GBS: f64 = 4.0
+/// 3% ratchet hysteresis for the monotonic session max bandwidth (mactop).
+const ANE_BW_RATCHET: f64 = 1.03
+
+@inline
+priv fn ane_power_pct(ane_w: f64) -> f64 {
+    clamp_pct(ane_w / ANE_MAX_POWER_W * 100.0)
+}
+
+/// Runs mactop's `aneUtilizationPercent` priority ladder once per sample, mutating the session
+/// latches (`ane_watts_seen`, `ane_bw_mode_latched`, `max_ane_bw_seen`) and returning the
+/// utilization percentage:
+///   0. power: once any positive ANE watts are observed this session, `min(100, ane_w / 8 * 100)`
+///   0a. exclave ANE: binary 100 when active, else 0 (never latches bandwidth mode)
+///   0b. powered ANE: clamp(active%, 0, 100) (never latches bandwidth mode)
+///   1. PMP residency: active% clamped; latches bandwidth mode when active
+///   2. bandwidth: latches bandwidth mode, ratchets session max bandwidth by >3%, scales
+///      against `max(max_ane_bw_seen, 4.0)` and clamps to 100
+/// Reaching step 1 implies no positive watts were seen, so `ane_w` is already zero here.
+priv fn ane_utilization_step(mut s: AppState) -> f64 {
+    if s.soc.ane_w > 0.0 {
+        s.ane_watts_seen = true
+    }
+    if s.ane_watts_seen {
+        return ane_power_pct(s.soc.ane_w)
+    }
+    if s.soc.ane_exclave {
+        return if s.soc.ane_active_pct > 0.0 { 100.0 } else { 0.0 }
+    }
+    if s.soc.ane_powered {
+        return clamp_pct(s.soc.ane_active_pct)
+    }
+    if s.soc.ane_active_pct > 0.0 {
+        s.ane_bw_mode_latched = true
+        return clamp_pct(s.soc.ane_active_pct)
+    }
+    if s.soc.ane_bw_gb_s <= 0.0 {
+        return 0.0
+    }
+    s.ane_bw_mode_latched = true
+    if s.soc.ane_bw_gb_s > s.max_ane_bw_seen * ANE_BW_RATCHET {
+        s.max_ane_bw_seen = s.soc.ane_bw_gb_s
+    }
+    let ref_bw = if s.max_ane_bw_seen > ANE_BW_REF_FLOOR_GBS {
+        s.max_ane_bw_seen
+    } else {
+        ANE_BW_REF_FLOOR_GBS
+    }
+    clamp_pct(s.soc.ane_bw_gb_s / ref_bw * 100.0)
+}
+
+/// mactop `aneUsesPowerTier`: the latch is set whenever positive watts were observed
+/// (including the current sample, which runs before labels are built).
+@inline
+priv fn ane_uses_power_tier(s: AppState) -> bool {
+    s.ane_watts_seen
+}
+
+/// mactop `aneBWLabelMode`: bandwidth-form labels only when the power channel yields nothing
+/// and the engine is not in an exclave / power-domain fallback tier. Without the watts latch
+/// `ane_w` is necessarily zero, so no extra watts check is needed here.
+priv fn ane_bw_label_mode(s: AppState) -> bool {
+    if s.soc.ane_exclave || s.soc.ane_powered || s.ane_watts_seen {
+        return false
+    }
+    s.soc.ane_active_pct > 0.0 || s.soc.ane_bw_gb_s > 0.0 || s.ane_bw_mode_latched
+}
+
+// ---------------------------------------------------------------------------
+// Construction & metric ingestion
+// ---------------------------------------------------------------------------
+
+/// Creates initial state with default metrics, ANE latches off, sparkline buffer sized
+/// `clamp(initial_width, 500, MAX_SPARKLINE_WIDTH)` and default read-only process-list
+/// settings (CPU sort descending).
+pub fn new(info: hemotop.model.StaticInfo, initial_width: i32) -> AppState {
+    let hist_len = std.num.clamp(initial_width, 500, MAX_SPARKLINE_WIDTH).to_u64()
+    AppState {
+        info: info.clone()
+        power_history: Vec.filled<f64>(hist_len, -1.0)
+    }
+}
+
+/// Ingests one 1-second SoC + memory sample:
+/// - sticky non-zero CPU cluster frequencies (MHz -> GHz in the gauge title)
+/// - plausible-power clamping and `System = Total - components`, `Total = max(system, components)`
+/// - ANE utilization / bandwidth-mode state machine
+/// - power sparkline history shift + adaptive scale + average over positive entries
+pub fn apply_soc(mut s: AppState, soc: hemotop.model.SocSample, cpu_avg_pct: f64, mem: hemotop.model.MemSample) {
+    s.soc = soc.clone()
+    s.mem = mem
+    s.cpu_avg_pct = valid_rate_or_missing(cpu_avg_pct)
+    if soc.e_freq_mhz > 0 {
+        s.last_e_freq_mhz = soc.e_freq_mhz
+    }
+    if soc.p_freq_mhz > 0 {
+        s.last_p_freq_mhz = soc.p_freq_mhz
+    }
+    if soc.s_freq_mhz > 0 {
+        s.last_s_freq_mhz = soc.s_freq_mhz
+    }
+    s.soc.gpu_active_pct = finite_or_zero(soc.gpu_active_pct)
+    s.soc.ane_active_pct = finite_or_zero(soc.ane_active_pct)
+    s.soc.dram_bw_gb_s = finite_or_zero(soc.dram_bw_gb_s)
+    s.soc.battery_power_w = finite_or_zero(soc.battery_power_w)
+    s.soc.ane_bw_gb_s = finite_positive_or_zero(soc.ane_bw_gb_s)
+    s.soc.cpu_temp_c = finite_positive_or_zero(soc.cpu_temp_c)
+    s.soc.gpu_temp_c = finite_positive_or_zero(soc.gpu_temp_c)
+    // Power normalization (plausiblePowerW + normalizeSocMetricsPower)
+    s.soc.cpu_w = plausible_power(soc.cpu_w)
+    s.soc.gpu_w = plausible_power(soc.gpu_w)
+    s.soc.gpu_sram_w = plausible_power(soc.gpu_sram_w)
+    s.soc.ane_w = plausible_power(soc.ane_w)
+    s.soc.dram_w = plausible_power(soc.dram_w)
+    s.soc.system_w = plausible_power(soc.system_w)
+    let component_sum = s.soc.cpu_w + s.soc.gpu_w + s.soc.gpu_sram_w + s.soc.ane_w + s.soc.dram_w
+    s.total_w = std.f64.max(s.soc.system_w, component_sum)
+    s.system_extra_w = if s.soc.system_w > 0.0 { s.total_w - component_sum } else { -1.0 }
+    // The C sampler latches bandwidth mode on dead per-block energy counters before computing
+    // utilization and the label mode for the same tick.
+    if soc.dead_energy_counters {
+        s.ane_bw_mode_latched = true
+    }
+    s.ane_util_pct = ane_utilization_step(mut s)
+    s.ane_bw_mode = ane_bw_label_mode(s)
+    // A real zero is part of the average. A missing measurement leaves a gap.
+    let capacity = s.power_history.len()
+    if capacity > 0 {
+        s.power_history[s.power_next] = current_watts(s)
+        s.power_next = (s.power_next + 1) % capacity
+    }
+}
+
+priv fn current_watts(s: AppState) -> f64 {
+    if s.soc.ioreport_available || s.total_w > 0.0 { s.total_w } else { -1.0 }
+}
+
+/// Ingests one sample, taking ownership of the volume list without cloning.
+pub fn apply_net_disk(mut s: AppState, move nd: hemotop.model.NetDiskSample) {
+    s.net_in_bps = valid_rate_or_missing(nd.net_in_bps)
+    s.net_out_bps = valid_rate_or_missing(nd.net_out_bps)
+    s.disk_read_kbs = valid_rate_or_missing(nd.disk_read_kbs)
+    s.disk_write_kbs = valid_rate_or_missing(nd.disk_write_kbs)
+    s.eth_speed_mbps = nd.eth_speed_mbps
+    s.volumes = move nd.volumes
+}
+
+/// Replaces the process list unless frozen (`f` freezes only the list; CPU/GPU/power/net keep
+/// updating). Takes ownership of `procs` and sanitizes non-finite process floats to 0.0 so
+/// sorting and formatting never see NaN/infinities. Selection is a row, not a process: it stays
+/// in place while the list reorders and only moves to remain within the displayed row count.
+pub fn apply_processes(mut s: AppState, move procs: Vec<hemotop.model.ProcEntry>) {
+    if s.is_frozen {
+        return
+    }
+    let n = procs.len()
+    let i: u64 = 0
+    while i < n {
+        procs[i].cpu_pct = finite_or_zero(procs[i].cpu_pct)
+        procs[i].gpu_ms_per_s = finite_or_zero(procs[i].gpu_ms_per_s)
+        procs[i].cpu_time_sec = finite_or_zero(procs[i].cpu_time_sec)
+        i += 1
+    }
+    s.procs = move procs
+    set_sort(mut s, s.selected_col, s.sort_reverse)
+    s.selected_row = std.num.clamp(s.selected_row, 0, count_displayed(s))
+}
+
+// ---------------------------------------------------------------------------
+// Process filtering / sorting helpers
+// ---------------------------------------------------------------------------
+
+/// Number of processes matching the active command filter (case-insensitive substring).
+priv fn count_displayed(s: AppState) -> i32 {
+    if s.search_text.is_empty() {
+        return s.procs.len().to_i32()
+    }
+    let n: i32 = 0
+    for p in s.procs {
+        if hemotop.format.contains_ci(p.command, s.search_text) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Finite floats only: `apply_processes` replaces the rest.
+priv fn compare_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// PID, USER and CMD sort ascending and the measured columns descending. `rev` flips either,
+/// but equal rows always stay in PID order.
+priv fn compare_procs(a: hemotop.model.ProcEntry, b: hemotop.model.ProcEntry, col: i32, rev: bool) -> std.Ordering {
+    let ord = if col == 0 {
+        a.pid.cmp(b.pid)
+    } else if col == 1 {
+        hemotop.format.cmp_ci(a.user, b.user)
+    } else if col == 2 {
+        b.mem_kib.cmp(a.mem_kib)
+    } else if col == 3 {
+        compare_f64(b.cpu_pct, a.cpu_pct)
+    } else if col == 4 {
+        compare_f64(b.gpu_ms_per_s, a.gpu_ms_per_s)
+    } else if col == 5 {
+        compare_f64(b.cpu_time_sec, a.cpu_time_sec)
+    } else {
+        hemotop.format.cmp_ci(a.command, b.command)
+    }
+    if ord is .Equal {
+        a.pid.cmp(b.pid)
+    } else if rev {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
+/// Sorts the stored list once per sample or sort change, so that frames only filter it.
+priv fn set_sort(mut s: AppState, col: i32, rev: bool) {
+    s.selected_col = col
+    s.sort_reverse = rev
+    s.procs.sort_by { a, b => compare_procs(a, b, col, rev) }
+}
+
+/// Indexes into `s.procs` of the processes matching the command filter, in display order.
+priv fn display_procs(s: AppState) -> Vec<u64> {
+    let total = s.procs.len()
+    let out = Vec.with_capacity<u64>(total)
+    for i in 0..total {
+        if s.search_text.is_empty() || hemotop.format.contains_ci(s.procs[i].command, s.search_text) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Read-only input handling
+// ---------------------------------------------------------------------------
+
+/// Removes the final byte of search text. Search input only accepts ASCII 32..126 (plus the
+/// Space event), so the search string is always ASCII and one scalar equals one byte.
+priv fn drop_last_ascii(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let out = ""
+    out.push(s[0..s.len() - 1])
+    out
+}
+
+/// A changed query selects its first match.
+priv fn on_search_text_changed(mut s: AppState) {
+    s.selected_row = if count_displayed(s) > 0 { 1 } else { 0 }
+}
+
+/// Row 0 is the header, which means no selection.
+priv fn move_selection(mut s: AppState, ev: hemotop.model.TtyEvent) {
+    let count = count_displayed(s)
+    s.selected_row = if ev is .Home {
+        std.num.min(1, count)
+    } else if ev is .End {
+        count
+    } else {
+        let delta = if ev is .Up { -1 } else { 1 }
+        std.num.clamp(s.selected_row + delta, 0, count)
+    }
+}
+
+/// Moves by a page of `delta` rows, stopping at the first and last process.
+priv fn move_page(mut s: AppState, delta: i32) {
+    let count = count_displayed(s)
+    s.selected_row = std.num.clamp(s.selected_row + delta, std.num.min(1, count), count)
+}
+
+@derive(Copy)
+pub enum EventResult {
+    Ignored
+    Changed
+    Quit
+}
+
+/// Handles one key while the search prompt is active (`/`). Printable ASCII chars and space
+/// append, Backspace deletes the last scalar, Escape clears text and exits, Enter keeps the
+/// filter and exits. Printable shortcuts such as q and f are literal search text.
+priv fn handle_search_event(mut s: AppState, ev: hemotop.model.TtyEvent) -> EventResult {
+    if ev is .Escape {
+        s.search_mode = false
+        s.search_text = ""
+    } else if ev is .Enter {
+        s.search_mode = false
+    } else if ev is .Backspace {
+        if s.search_text.is_empty() {
+            return .Ignored
+        }
+        s.search_text = drop_last_ascii(s.search_text)
+        on_search_text_changed(mut s)
+    } else if ev is .Space {
+        s.search_text.push(" ")
+        on_search_text_changed(mut s)
+    } else if ev is .Char { ch } {
+        if ch < 32 || ch > 126 {
+            return .Ignored
+        }
+        s.search_text.push_byte(ch)
+        on_search_text_changed(mut s)
+    } else {
+        return .Ignored
+    }
+    .Changed
+}
+
+/// Only the documented process-list keys have effects.
+priv fn handle_normal_char(mut s: AppState, ch: u8) -> EventResult {
+    if ch == 'q' {
+        return .Quit
+    }
+    if ch == 'k' {
+        move_selection(mut s, hemotop.model.TtyEvent.Up)
+    } else if ch == 'j' {
+        move_selection(mut s, hemotop.model.TtyEvent.Down)
+    } else if ch == 'g' {
+        move_selection(mut s, hemotop.model.TtyEvent.Home)
+    } else if ch == 'G' {
+        move_selection(mut s, hemotop.model.TtyEvent.End)
+    } else if ch == '/' {
+        s.search_mode = true
+        s.search_text = ""
+    } else if ch == 'f' {
+        s.is_frozen = !s.is_frozen
+    } else if ch == ' ' {
+        set_sort(mut s, s.selected_col, !s.sort_reverse)
+    } else {
+        return .Ignored
+    }
+    .Changed
+}
+
+/// Distinguish ignored keys so the main loop can skip view creation and rendering.
+/// `page_rows` is the visible process count (`proc_page_rows`), used by Page Up/Down.
+pub fn process_event(mut s: AppState, ev: hemotop.model.TtyEvent, page_rows: i32) -> EventResult {
+    if ev is .Quit {
+        return .Quit
+    }
+    // Vertical movement also works while typing a search.
+    if ev is .Up || ev is .Down || ev is .Home || ev is .End {
+        move_selection(mut s, ev)
+        return .Changed
+    }
+    if ev is .PageUp || ev is .PageDown {
+        let page = std.num.max(page_rows, 1)
+        move_page(mut s, if ev is .PageUp { -page } else { page })
+        return .Changed
+    }
+    if s.search_mode {
+        return handle_search_event(mut s, ev)
+    }
+    if ev is .Char { ch } {
+        return handle_normal_char(mut s, ch)
+    }
+    if ev is .Left && s.selected_col > 0 {
+        set_sort(mut s, s.selected_col - 1, s.sort_reverse)
+    } else if ev is .Right && s.selected_col < 6 {
+        set_sort(mut s, s.selected_col + 1, s.sort_reverse)
+    } else if ev is .Enter || ev is .Space {
+        set_sort(mut s, s.selected_col, !s.sort_reverse)
+    } else if ev is .Escape && !s.search_text.is_empty() {
+        s.search_text = ""
+    } else if ev is .Escape && s.selected_row > 0 {
+        // Release the selection so the list shows its top rows again.
+        s.selected_row = 0
+    } else {
+        return .Ignored
+    }
+    .Changed
+}
