@@ -48,30 +48,17 @@ otool -L hemotop
 Requirements: 0 clang warnings, 0 lint findings, `otool -L hemotop` lists only
 `CoreFoundation`, `IOKit`, and `libSystem.B.dylib`.
 
-## Blood Gotchas
+## Blood
 
-- Locals are mutable with `let` (`let mut` is rejected). Use `mut x: T` for mutable params and
-  `move` for ownership transfer. One statement per line; no trailing semicolons.
-- `//` / `///` comments only (`/* */` is refused). No `as` casts; use `.to_i32()`, `.to_u64()`,
-  etc.
-- Explicit `pub` / `priv` visibility (bare `fn` is public and trips `unwired_export`). Use
-  `@derive(Copy)`, not `copy struct`. `str` has no `+`; use `"$x"` interpolation or `Bytes`.
-- `extern service` cannot take/return bare `str`; use `std.ffi.CStr` or `[u8]`. All imported C
-  symbols must match `ffi.symbols` (`hemotop_*`), enforced by `build`/`test` (not `check`).
-- Keep `large_copy_struct` (>64 B) clean and keep `ffi_tests.blood` ABI size assertions in sync
-  with `c/macos_bridge.h`.
-- Sibling `*_tests.blood` files share the namespace and can call free `priv fn`, but not
-  `priv fn Type.method`.
+Use the Blood language skill shipped with the toolchain version pinned in
+`package.blood`. If skill loading is unavailable, consult the documentation from
+that same Blood release; do not assume syntax from another version.
+
+Keep `ffi_tests.blood` ABI size assertions in sync with `c/macos_bridge.h`.
 
 ## Non-Obvious Traps (Do Not Regress)
 
-- **Never use `IOReportCopyAllChannels`** — it allocates thousands of channel dicts and leaves
-  ~2 MiB of permanent malloc fragmentation. Keep targeted `IOReportCopyChannelsInGroup` calls.
-- **Do not add `NOTE_BACKGROUND` to `kevent64`** — it stretches the 1 s cadence to ~1.2 s on
-  macOS 27.
 - **Single-threaded, leak-free bridge** — `hemotop_shutdown` must stay idempotent and free all
   handles/buffers (target 0 leaks under `leaks`/ASan).
 - **Terminal safety** — preserve control-character sanitization and the closed, license-free
   one-column glyph allowlist in `canvas.blood`; do not embed Unicode data tables.
-- **Sparkline glyphs** — draw with border line glyphs, not block glyphs (`▁`–`█`), which split
-  into stripes under Terminal.app line spacing.
