@@ -250,6 +250,10 @@ pub fn sample_net_disk() -> hemotop.model.NetDiskSample needs { MacBridge } {
     }
 }
 
+// Process usage flags (must match HEMOTOP_PROC_* in c/macos_bridge.h).
+priv const PROC_USAGE_VALID: i32 = 1
+priv const PROC_CPU_DELTA_VALID: i32 = 2
+
 /// Samples all processes (read-only) in kernel order.
 pub fn sample_processes(sys_gpu_pct: f64) -> Vec<hemotop.model.ProcEntry> needs { MacBridge } {
     let count: i32 = MacBridge.sample_processes(sys_gpu_pct)
@@ -262,8 +266,8 @@ pub fn sample_processes(sys_gpu_pct: f64) -> Vec<hemotop.model.ProcEntry> needs 
             MacBridge.process_get(idx, mut c)
             out.push(hemotop.model.ProcEntry {
                 pid: c.pid,
-                usage_available: (c.usage_flags & 1) != 0,
-                cpu_rate_available: (c.usage_flags & 2) != 0,
+                usage_available: (c.usage_flags & PROC_USAGE_VALID) != 0,
+                cpu_rate_available: (c.usage_flags & PROC_CPU_DELTA_VALID) != 0,
                 user: cstr_to_str(MacBridge.process_user(idx)),
                 mem_kib: c.mem_kib,
                 cpu_pct: c.cpu_pct,

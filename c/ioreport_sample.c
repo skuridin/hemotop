@@ -42,13 +42,11 @@ static int cluster_freq(const hemotop_cluster_agg_t *c) {
 }
 
 typedef struct {
-  int64_t read;
-  int64_t write;
+  int64_t rw;
   int64_t combined;
 } hemotop_amc_acc_t;
 
 // AMC roles are consecutive (EXACT, TOTAL, PRIM, PART, CLIENT, ANE).
-#define IR_AMC_DRAM_SLOTS 5
 #define IR_AMC_SLOTS 6
 #define IR_AMC_IDX(role) ((int)(role) - (int)IR_ROLE_AMC_EXACT)
 
@@ -112,8 +110,7 @@ static void ir_state_add_simple(ir_main_acc_t *a, uint8_t role,
     case IR_ROLE_AMC_CLIENT:
     case IR_ROLE_AMC_ANE: {
       hemotop_amc_acc_t *acc = &a->amc[IR_AMC_IDX(role)];
-      if (e->dir == 1) acc->read += (int64_t)d;
-      else if (e->dir == 2) acc->write += (int64_t)d;
+      if (e->dir == 1 || e->dir == 2) acc->rw += (int64_t)d;
       else acc->combined += (int64_t)d;
       break;
     }
@@ -172,6 +169,24 @@ static int ir_sample_count_matches(ir_stream_t *st, CFDictionaryRef sample) {
   return arr != NULL && CFArrayGetCount(arr) == st->count;
 }
 
+static uint64_t ir_delta_simple(ir_ch_entry_t *e, CFDictionaryRef item) {
+  int64_t sv = hb_ir_api.SimpleGetIntegerValue(item, 0);
+  uint64_t cur = sv > 0 ? (uint64_t)sv : 0;
+  uint64_t d = cur >= e->prev_simple ? cur - e->prev_simple : 0;
+  e->prev_simple = cur;
+  return d;
+}
+
+static void ir_delta_residency(ir_ch_entry_t *e, CFDictionaryRef item,
+                               uint64_t *d) {
+  for (int s = 0; s < e->state_count; s++) {
+    int64_t rv = hb_ir_api.StateGetResidency(item, s);
+    uint64_t cur = rv > 0 ? (uint64_t)rv : 0;
+    d[s] = cur >= e->prev_res[s] ? cur - e->prev_res[s] : 0;
+    e->prev_res[s] = cur;
+  }
+}
+
 // O(N) pure-C delta consumption for the main (CPU+GPU+CLPC+EM/AMC) stream.
 static void ir_consume_main(ir_stream_t *st, CFDictionaryRef sample,
                             double durSec, ir_main_acc_t *a) {
@@ -184,23 +199,13 @@ static void ir_consume_main(ir_stream_t *st, CFDictionaryRef sample,
     CFDictionaryRef item = (CFDictionaryRef)CFArrayGetValueAtIndex(arr, i);
     if (item == NULL) continue;
     if (e->is_simple) {
-      int64_t sv = hb_ir_api.SimpleGetIntegerValue(item, 0);
-      uint64_t cur = sv > 0 ? (uint64_t)sv : 0;
-      uint64_t d = cur >= e->prev_simple ? cur - e->prev_simple : 0;
-      e->prev_simple = cur;
-      if (d == 0) continue;
-      ir_state_add_simple(a, role, e, d, durSec);
+      uint64_t d = ir_delta_simple(e, item);
+      if (d > 0) ir_state_add_simple(a, role, e, d, durSec);
       continue;
     }
     int n = e->state_count;
     uint64_t d[IR_MAX_STATES];
-    for (int s = 0; s < n; s++) {
-      int64_t rv = hb_ir_api.StateGetResidency(item, s);
-      uint64_t cur = rv > 0 ? (uint64_t)rv : 0;
-      uint64_t dv = cur >= e->prev_res[s] ? cur - e->prev_res[s] : 0;
-      e->prev_res[s] = cur;
-      d[s] = dv;
-    }
+    ir_delta_residency(e, item, d);
     if (role == IR_ROLE_GPU_GPUPH) {
       uint64_t total = 0, active = 0;
       double wf = 0.0;
@@ -227,8 +232,8 @@ static void ir_consume_pmp(ir_stream_t *st, CFDictionaryRef sample,
       (CFArrayRef)CFDictionaryGetValue(sample, CFSTR("IOReportChannels"));
   double keymax[IR_MAX_KEYED];
   memset(keymax, 0, sizeof(keymax));
-  double dramRead = 0.0, dramWrite = 0.0, dramComb = 0.0;
-  double aneRead = 0.0, aneWrite = 0.0, aneComb = 0.0;
+  double dramRw = 0.0, dramComb = 0.0;
+  double aneRw = 0.0, aneComb = 0.0;
   double aneActive = 0.0;
   for (int i = 0; i < st->count; i++) {
     ir_ch_entry_t *e = &st->entries[i];
@@ -237,27 +242,17 @@ static void ir_consume_pmp(ir_stream_t *st, CFDictionaryRef sample,
     CFDictionaryRef item = (CFDictionaryRef)CFArrayGetValueAtIndex(arr, i);
     if (item == NULL) continue;
     if (e->is_simple) {
-      int64_t sv = hb_ir_api.SimpleGetIntegerValue(item, 0);
-      uint64_t cur = sv > 0 ? (uint64_t)sv : 0;
-      uint64_t d = cur >= e->prev_simple ? cur - e->prev_simple : 0;
-      e->prev_simple = cur;
+      uint64_t d = ir_delta_simple(e, item);
       if (role == IR_ROLE_PMP_DRAM_BW && d > 0 && intervalSec > 0.0) {
         double gbs = (double)d / intervalSec / 1e9;
         if (e->dir == 3) dramComb += gbs;
-        else if (e->dir == 1) dramRead += gbs;
-        else if (e->dir == 2) dramWrite += gbs;
+        else if (e->dir == 1 || e->dir == 2) dramRw += gbs;
       }
       continue;
     }
     int n = e->state_count;
     uint64_t d[IR_MAX_STATES];
-    for (int s = 0; s < n; s++) {
-      int64_t rv = hb_ir_api.StateGetResidency(item, s);
-      uint64_t cur = rv > 0 ? (uint64_t)rv : 0;
-      uint64_t dv = cur >= e->prev_res[s] ? cur - e->prev_res[s] : 0;
-      e->prev_res[s] = cur;
-      d[s] = dv;
-    }
+    ir_delta_residency(e, item, d);
     if (role == IR_ROLE_PMP_ANE_UTIL) {
       uint64_t total = 0, active = 0;
       for (int s = 0; s < n; s++) {
@@ -273,7 +268,7 @@ static void ir_consume_pmp(ir_stream_t *st, CFDictionaryRef sample,
                role == IR_ROLE_PMP_CPU_POWER) {
       double avg =
           ir_weighted_avg(e, d, n, role == IR_ROLE_PMP_AMCC_DCS_BW);
-      if (e->key_slot != 0xFFFF && avg > keymax[e->key_slot])
+      if (e->key_slot != IR_NO_KEY_SLOT && avg > keymax[e->key_slot])
         keymax[e->key_slot] = avg;
     }
   }
@@ -284,23 +279,19 @@ static void ir_consume_pmp(ir_stream_t *st, CFDictionaryRef sample,
     uint8_t fam = st->keys[k].family;
     uint8_t kind = st->keys[k].kind;
     if (fam == 0) {
-      if (kind == 1) dramRead += v;
-      else if (kind == 2) dramWrite += v;
+      if (kind == 1 || kind == 2) dramRw += v;
       else if (kind == 3) dramComb += v;
     } else if (fam == 1) {
-      if (kind == 0) aneRead += v;
-      else if (kind == 1) aneWrite += v;
+      if (kind == 0 || kind == 1) aneRw += v;
       else if (kind == 2) aneComb += v;
     } else if (fam == 2) {
       cpuPower += v;
     }
   }
   out->valid = 1;
-  out->dram_read_gbs = dramRead;
-  out->dram_write_gbs = dramWrite;
+  out->dram_rw_gbs = dramRw;
   out->dram_comb_gbs = dramComb;
-  out->ane_read_gbs = aneRead;
-  out->ane_write_gbs = aneWrite;
+  out->ane_rw_gbs = aneRw;
   out->ane_comb_gbs = aneComb;
   out->ane_active_pct = aneActive;
   out->cpu_power_w = cpuPower;
@@ -440,58 +431,36 @@ static int ir_measure(hemotop_soc_sample_t *out) {
   }
 
   // DRAM bandwidth: AMC Stats direct counters, else PMP AMCC histograms.
-  int64_t dramRead = 0, dramWrite = 0;
+  int64_t dramBytes = 0;
   for (int i = 0; i < IR_AMC_IDX(IR_ROLE_AMC_CLIENT); i++) {
     const hemotop_amc_acc_t *acc = &a.amc[i];
-    if (acc->read + acc->write > 0) {
-      dramRead = acc->read;
-      dramWrite = acc->write;
+    if (acc->rw > 0) {
+      dramBytes = acc->rw;
       break;
     }
     if (acc->combined > 0) {
-      dramRead = acc->combined / 2;
-      dramWrite = acc->combined - dramRead;
+      dramBytes = acc->combined;
       break;
     }
   }
-  if (dramRead + dramWrite == 0) {
+  if (dramBytes == 0) {
     const hemotop_amc_acc_t *client = &a.amc[IR_AMC_IDX(IR_ROLE_AMC_CLIENT)];
-    if (client->read + client->write > 0) {
-      dramRead = client->read;
-      dramWrite = client->write;
-    }
+    if (client->rw > 0) dramBytes = client->rw;
   }
   double dramBwGBs = 0.0;
-  if (dramRead + dramWrite > 0) {
-    dramBwGBs = (double)(dramRead + dramWrite) / intervalSec / 1e9;
+  if (dramBytes > 0) {
+    dramBwGBs = (double)dramBytes / intervalSec / 1e9;
   } else if (havePmp) {
-    double rd = pm->dram_read_gbs;
-    double wr = pm->dram_write_gbs;
-    double comb = pm->dram_comb_gbs;
-    if (comb > 0.0) {
-      if (rd + wr <= 0.0) {
-        rd = comb / 2.0;
-        wr = comb - rd;
-      } else {
-        double scale = comb / (rd + wr);
-        rd *= scale;
-        wr = comb - rd;
-      }
-    }
-    dramBwGBs = rd + wr;
+    dramBwGBs = pm->dram_comb_gbs > 0.0 ? pm->dram_comb_gbs : pm->dram_rw_gbs;
   }
 
-  // ANE bandwidth: AMC RD/WR, else PMP AF BW split, else combined.
+  // ANE bandwidth: AMC RD/WR, else PMP AF BW RD/WR, else combined.
   const hemotop_amc_acc_t *amcAne = &a.amc[IR_AMC_IDX(IR_ROLE_AMC_ANE)];
   double aneBwGBs = 0.0;
-  if (amcAne->read + amcAne->write > 0) {
-    aneBwGBs = (double)(amcAne->read + amcAne->write) / intervalSec / 1e9;
+  if (amcAne->rw > 0) {
+    aneBwGBs = (double)amcAne->rw / intervalSec / 1e9;
   } else if (havePmp) {
-    double rd = pm->ane_read_gbs;
-    double wr = pm->ane_write_gbs;
-    double comb = pm->ane_comb_gbs;
-    if (rd + wr > 0.0) aneBwGBs = rd + wr;
-    else aneBwGBs = comb;
+    aneBwGBs = pm->ane_rw_gbs > 0.0 ? pm->ane_rw_gbs : pm->ane_comb_gbs;
   }
   int haveAneBw = aneBwGBs > 0.0;
 

@@ -337,10 +337,7 @@ int32_t hemotop_sample_processes(double sys_gpu_pct) {
   g_proc.prev = g_proc.cur;
   g_proc.cur = reused;
 
-  if (hb_tb.denom == 0) {
-    mach_timebase_info(&hb_tb);
-    if (hb_tb.denom == 0) hb_tb.denom = 1;
-  }
+  int have_tb = hb_ensure_timebase();
 
   struct kinfo_proc *kps = (struct kinfo_proc *)g_proc.sysctl.buf;
   for (int i = 0; i < kpCount; i++) {
@@ -375,7 +372,9 @@ int32_t hemotop_sample_processes(double sys_gpu_pct) {
       continue;
     }
     uint64_t rawTime = ri.ri_user_time + ri.ri_system_time;
-    r->time_ns = (uint64_t)((__uint128_t)rawTime * hb_tb.numer / hb_tb.denom);
+    r->time_ns =
+        have_tb ? (uint64_t)((__uint128_t)rawTime * hb_tb.numer / hb_tb.denom)
+                : 0;
     r->mem_kib = (ri.ri_phys_footprint != 0 ? ri.ri_phys_footprint : ri.ri_resident_size) / 1024;
     r->sampled_ns = now_ns;
     r->usage_flags = HEMOTOP_PROC_USAGE_VALID;

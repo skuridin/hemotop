@@ -36,11 +36,6 @@ pub struct Canvas {
     cells: Vec<Cell>
 }
 
-/// String view of a cell's glyph (test/debug helper; hot paths use `cell.glyph` directly).
-pub fn Cell.glyph_str(cell: Cell) -> str {
-    std.text.from_scalar(cell.glyph)
-}
-
 /// The empty cell: a space in the terminal default style.
 @inline
 priv fn blank_cell() -> Cell {
@@ -190,20 +185,7 @@ pub fn Canvas.set_cell(mut c: Canvas, x: i32, y: i32, glyph: str, fg: Color, bg:
 /// of the canvas are clipped; off-row calls are a no-op. Writes `u32` scalars directly into
 /// the cell grid with zero `str` allocations.
 pub fn Canvas.put_str(mut c: Canvas, x: i32, y: i32, text: str, fg: Color, bg: Color, bold: bool) {
-    if y < 0 || y >= c.height || x >= c.width {
-        return
-    }
-    let cx: i64 = x.to_i64()
-    let right: i64 = c.width.to_i64()
-    let row_base = y.to_u64() * c.width.to_u64()
-    for ch: u32 in text.chars() {
-        if !is_zero_width_scalar(ch) {
-            if cx >= 0 && cx < right {
-                c.cells.items.set(row_base + cx.to_u64(), Cell { glyph: visible_glyph(ch), fg, bg, bold })
-            }
-            cx += 1
-        }
-    }
+    c.put_str_clipped(x, y, text, 0, c.width, fg, bg, bold)
 }
 
 /// Writes `text` at `(x, y)` clipped to the column span `[clip_left, clip_right)`.

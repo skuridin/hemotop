@@ -269,7 +269,9 @@ static int smc_key_type_is_scaled(io_connect_t conn, const char *key) {
 
 static int smc_get_key_count(io_connect_t conn) {
   hemotop_smc_keydata_t val;
-  if (smc_read_key(conn, "#KEY", &val) != kIOReturnSuccess) return 0;
+  if (smc_read_key(conn, "#KEY", &val) != kIOReturnSuccess ||
+      val.keyInfo.dataSize < 4)
+    return 0;
   return (int)(((uint32_t)val.bytes[0] << 24) | ((uint32_t)val.bytes[1] << 16) |
                ((uint32_t)val.bytes[2] << 8) | val.bytes[3]);
 }

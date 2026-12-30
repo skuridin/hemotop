@@ -64,7 +64,7 @@ priv fn ane_gauge_inner_label(s: AppState) -> str {
 
 /// Column indexes: 0 PID, 1 USER, 2 MEM, 3 CPU, 4 GPU, 5 TIME, 6 CMD.
 priv fn column_label(col: i32) -> str {
-    if col >= 0 && col < 7 {
+    if col >= 0 && col < PROC_COL_COUNT {
         PROC_COL_LABELS[col.to_u64()]
     } else {
         "CMD"
@@ -479,13 +479,13 @@ priv fn proc_panel_inner_w(term_w: i32) -> i32 {
 
 /// Keep the active sort column visible. Reserve nine cells for command names when
 /// possible, then add columns by priority, retaining their original display order.
-priv fn proc_widths(term_w: i32, selected_col: i32) -> [i32; 7] {
-    let room = proc_panel_inner_w(term_w)
+priv fn proc_widths_for(inner_w: i32, selected_col: i32) -> [i32; 7] {
+    let room = inner_w
     let widths: [i32; 7] = [0, 0, 0, 0, 0, 0, 0]
     let priority: [i32; 7] = [selected_col, 3, 0, 2, 4, 1, 5]
     for col in priority {
         let i = col.to_u64()
-        if i < 6 && widths[i] == 0 {
+        if i < (PROC_COL_COUNT - 1).to_u64() && widths[i] == 0 {
             let w = PROC_COL_WIDTHS[i]
             if room >= w + 10 || col == selected_col && room >= w + 5 {
                 widths[i] = w
@@ -493,22 +493,25 @@ priv fn proc_widths(term_w: i32, selected_col: i32) -> [i32; 7] {
             }
         }
     }
-    widths[6] = std.num.max(room, 0)
+    widths[(PROC_COL_COUNT - 1).to_u64()] = std.num.max(room, 0)
     widths
 }
 
+priv fn proc_widths(term_w: i32, selected_col: i32) -> [i32; 7] {
+    proc_widths_for(proc_panel_inner_w(term_w), selected_col)
+}
+
 priv fn build_header_cols_for(widths: [i32; 7], selected_col: i32, sort_reverse: bool) -> Vec<hemotop.model.HeaderCol> {
-    let cols = Vec.with_capacity<hemotop.model.HeaderCol>(7)
+    let cols = Vec.with_capacity<hemotop.model.HeaderCol>(PROC_COL_COUNT.to_u64())
     let i: i32 = 0
-    while i < 7 {
+    while i < PROC_COL_COUNT {
         let width = widths[i.to_u64()]
         if width > 0 {
             let text = column_label(i)
             if i == selected_col {
-                let ascending = i == 0 || i == 1 || i == 6
-                text.push(if ascending != sort_reverse { "↑" } else { "↓" })
+                text.push(if col_default_asc(i) != sort_reverse { "↑" } else { "↓" })
             }
-            let padded = if i == 1 || i == 6 {
+            let padded = if i == 1 || i == PROC_COL_COUNT - 1 {
                 hemotop.format.pad_right(text, width)
             } else {
                 hemotop.format.pad_left(text, width)
@@ -664,9 +667,10 @@ pub fn build_view(s: AppState, term_w: i32, term_h: i32) -> hemotop.model.Layout
     let n_procs = indices.len().to_i32()
     let sel_row = std.num.clamp(s.selected_row, 0, n_procs)
     let rects = hemotop.layout.layout5_rects(term_w, term_h)
-    let data_h = proc_page_rows(term_w, term_h)
+    let data_h = std.num.max(rects.process_list.h - 3, 0)
     let top_row = compute_top_row(sel_row, n_procs, data_h)
-    let widths = proc_widths(term_w, s.selected_col)
+    let proc_inner_w = std.num.clamp(rects.process_list.w - 2, 0, MAX_PROC_WIDTH)
+    let widths = proc_widths_for(proc_inner_w, s.selected_col)
     let rows = build_proc_rows(s, indices, widths, sel_row, top_row, data_h)
     let header_cols = build_header_cols_for(widths, s.selected_col, s.sort_reverse)
     let title_pair = proc_title(s, rects.process_list.w - 3)

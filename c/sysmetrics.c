@@ -7,8 +7,6 @@
 #include <ifaddrs.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
-#include <mach/processor_info.h>
-#include <mach/vm_map.h>
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <net/if_media.h>
@@ -18,9 +16,7 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/sysctl.h>
-#include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>

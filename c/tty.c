@@ -308,6 +308,23 @@ static int tty_read_more(int timeout_ms) {
   return -1;
 }
 
+// Waits briefly for `need` buffered bytes. Returns 1 if available, 0 on
+// timeout, or -2 when a signal is pending.
+static int tty_need_bytes(int need) {
+  if (g_tty.len >= need) return 1;
+  tty_read_more(25);
+  if (g_tty.sig_quit || g_tty.sig_winch) return -2;
+  return g_tty.len >= need ? 1 : 0;
+}
+
+static int csi_find_final(void) {
+  for (int i = 2; i < g_tty.len && i < 16; i++) {
+    uint8_t c = g_tty.buf[i];
+    if (c >= 0x40 && c <= 0x7e) return i;
+  }
+  return -1;
+}
+
 // Decodes one event from g_tty.buf. Returns:
 //   >= 0: event code (arg set for HEMOTOP_TTY_EVENT_CHAR), bytes consumed
 //   -1:   nothing consumed (buffer empty)
@@ -335,26 +352,22 @@ static int tty_decode(int32_t *arg) {
     }
   }
   // Escape sequence or lone Esc.
-  if (g_tty.len < 2) {
-    tty_read_more(25);
-    if (g_tty.sig_quit || g_tty.sig_winch) return -2;
-    if (g_tty.len < 2) {
-      tty_consume(1);
-      return HEMOTOP_TTY_EVENT_ESCAPE;
-    }
+  int have = tty_need_bytes(2);
+  if (have == -2) return -2;
+  if (have == 0) {
+    tty_consume(1);
+    return HEMOTOP_TTY_EVENT_ESCAPE;
   }
   uint8_t b1 = g_tty.buf[1];
   if (b1 != '[' && b1 != 'O') {
     tty_consume(1);
     return HEMOTOP_TTY_EVENT_ESCAPE;
   }
-  if (g_tty.len < 3) {
-    tty_read_more(25);
-    if (g_tty.sig_quit || g_tty.sig_winch) return -2;
-    if (g_tty.len < 3) {
-      tty_consume(1);
-      return HEMOTOP_TTY_EVENT_ESCAPE;
-    }
+  have = tty_need_bytes(3);
+  if (have == -2) return -2;
+  if (have == 0) {
+    tty_consume(1);
+    return HEMOTOP_TTY_EVENT_ESCAPE;
   }
   if (b1 == 'O') {
     uint8_t b2 = g_tty.buf[2];
@@ -370,28 +383,14 @@ static int tty_decode(int32_t *arg) {
     }
   }
   // CSI: final byte in 0x40..0x7e.
-  int idx = -1;
-  for (int i = 2; i < g_tty.len && i < 16; i++) {
-    uint8_t c = g_tty.buf[i];
-    if (c >= 0x40 && c <= 0x7e) {
-      idx = i;
-      break;
-    }
-  }
+  int idx = csi_find_final();
   if (idx < 0) {
     if (g_tty.len >= 16) {
       tty_consume(2);
       return -3;
     }
-    tty_read_more(25);
-    if (g_tty.sig_quit || g_tty.sig_winch) return -2;
-    for (int i = 2; i < g_tty.len && i < 16; i++) {
-      uint8_t c = g_tty.buf[i];
-      if (c >= 0x40 && c <= 0x7e) {
-        idx = i;
-        break;
-      }
-    }
+    if (tty_need_bytes(g_tty.len + 1) == -2) return -2;
+    idx = csi_find_final();
     if (idx < 0) {
       // Incomplete sequence: treat the ESC as a standalone Escape.
       tty_consume(1);

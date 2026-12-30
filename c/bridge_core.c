@@ -26,11 +26,16 @@ void hb_cf_to_cstr(CFStringRef s, char *buf, size_t n) {
   if (s != NULL) CFStringGetCString(s, buf, (CFIndex)n, kCFStringEncodingUTF8);
 }
 
+mach_timebase_info_data_t hb_tb;
+
+int hb_ensure_timebase(void) {
+  if (hb_tb.denom == 0) mach_timebase_info(&hb_tb);
+  return hb_tb.denom != 0;
+}
+
 uint64_t hb_monotonic_ns(void) {
-  static mach_timebase_info_data_t tb;
-  if (tb.denom == 0) mach_timebase_info(&tb);
-  if (tb.denom == 0) return 0;
-  return (uint64_t)((__uint128_t)mach_absolute_time() * tb.numer / tb.denom);
+  if (!hb_ensure_timebase()) return 0;
+  return (uint64_t)((__uint128_t)mach_absolute_time() * hb_tb.numer / hb_tb.denom);
 }
 
 int hb_cfnumber_to_ll(CFTypeRef ref, long long *out) {

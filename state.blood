@@ -3,6 +3,13 @@ namespace hemotop.state
 
 /// Sparkline ring-buffer width cap (protects `AppState.new` from hostile huge widths).
 const MAX_SPARKLINE_WIDTH: i32 = 4096
+/// Number of process-list columns (0 PID, 1 USER, 2 MEM, 3 CPU, 4 GPU, 5 TIME, 6 CMD).
+const PROC_COL_COUNT: i32 = 7
+
+/// Whether column `col` sorts ascending by default (PID, USER, CMD).
+priv fn col_default_asc(col: i32) -> bool {
+    col == 0 || col == 1 || col == 6
+}
 /// Session-wide UI state. Owns the latest normalized metrics, ANE session latches, power
 /// sparkline history and read-only process-list interaction state. Scalar fields start at
 /// their documented defaults; `new` only fills `info` and sizes the sparkline buffer.
@@ -288,19 +295,19 @@ priv fn compare_procs(a: hemotop.model.ProcEntry, b: hemotop.model.ProcEntry, co
     } else if col == 1 {
         hemotop.format.cmp_ci(a.user, b.user)
     } else if col == 2 {
-        b.mem_kib.cmp(a.mem_kib)
+        a.mem_kib.cmp(b.mem_kib)
     } else if col == 3 {
-        compare_f64(b.cpu_pct, a.cpu_pct)
+        compare_f64(a.cpu_pct, b.cpu_pct)
     } else if col == 4 {
-        compare_f64(b.gpu_ms_per_s, a.gpu_ms_per_s)
+        compare_f64(a.gpu_ms_per_s, b.gpu_ms_per_s)
     } else if col == 5 {
-        compare_f64(b.cpu_time_sec, a.cpu_time_sec)
+        compare_f64(a.cpu_time_sec, b.cpu_time_sec)
     } else {
         hemotop.format.cmp_ci(a.command, b.command)
     }
     if ord is .Equal {
         a.pid.cmp(b.pid)
-    } else if rev {
+    } else if col_default_asc(col) == rev {
         ord.reverse()
     } else {
         ord
@@ -452,7 +459,7 @@ pub fn process_event(mut s: AppState, ev: hemotop.model.TtyEvent, page_rows: i32
     }
     if ev is .Left && s.selected_col > 0 {
         set_sort(mut s, s.selected_col - 1, s.sort_reverse)
-    } else if ev is .Right && s.selected_col < 6 {
+    } else if ev is .Right && s.selected_col < PROC_COL_COUNT - 1 {
         set_sort(mut s, s.selected_col + 1, s.sort_reverse)
     } else if ev is .Enter || ev is .Space {
         set_sort(mut s, s.selected_col, !s.sort_reverse)

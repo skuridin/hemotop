@@ -37,6 +37,7 @@ typedef struct {
 void hb_cf_to_cstr(CFStringRef s, char *buf, size_t n);
 int hb_cfnumber_to_ll(CFTypeRef ref, long long *out);
 uint64_t hb_monotonic_ns(void);
+int hb_ensure_timebase(void);
 size_t hb_copy_bounded(char *dst, size_t dst_size, const char *src,
                        size_t src_limit);
 void hb_sysctl_buf_free(hemotop_sysctl_buf_t *sb);
@@ -86,6 +87,7 @@ extern mach_timebase_info_data_t hb_tb;
 // ---- pre-parsed channel tables (zero CFString/atof/sscanf per steady tick) --
 #define IR_MAX_STATES 64
 #define IR_MAX_KEYED 48
+#define IR_NO_KEY_SLOT 0xFFFF
 
 enum {
   IR_ROLE_SKIP = 0,
@@ -149,6 +151,7 @@ typedef struct {
   ir_ch_entry_t *entries;
   int count;
   int is_pmp;
+  int include_energy;
   int have_prev;
   uint64_t prev_time;
   ir_key_slot_t keys[IR_MAX_KEYED];
@@ -157,11 +160,9 @@ typedef struct {
 
 typedef struct {
   int valid;
-  double dram_read_gbs;
-  double dram_write_gbs;
+  double dram_rw_gbs;
   double dram_comb_gbs;
-  double ane_read_gbs;
-  double ane_write_gbs;
+  double ane_rw_gbs;
   double ane_comb_gbs;
   double ane_active_pct;
   double cpu_power_w;

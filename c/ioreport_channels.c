@@ -1,6 +1,6 @@
 // ioreport_channels.c - IOReport channel classification/filtering, targeted
-// per-group channel discovery, AppleCLPC synthetic energy channels, and pmgr
-// frequency-table parsing. Strictly read-only; single-threaded.
+// per-group channel discovery, and AppleCLPC synthetic energy channels.
+// Strictly read-only; single-threaded.
 
 #include "bridge_internal.h"
 
@@ -10,7 +10,7 @@
 #include <sys/sysctl.h>
 
 static void ir_merge(CFMutableDictionaryRef dst, CFDictionaryRef src) {
-  if (dst == NULL || src == NULL || hb_ir_api.Merge == NULL) return;
+  if (dst == NULL || src == NULL) return;
   hb_ir_api.Merge((CFDictionaryRef)dst, src, NULL);
 }
 
@@ -146,10 +146,6 @@ static int amcc_dcs_bw_direction(const char *chn) {
   return 0;
 }
 
-static int is_amcc_dcs_bw_channel(const char *sub, const char *chn) {
-  return strcmp(sub, "DCS BW") == 0 && amcc_dcs_bw_direction(chn) != 0;
-}
-
 double hb_ir_energy_unit_scale(CFStringRef unitRef) {
   if (unitRef == NULL) return 1e-6;
   char unit[32];
@@ -174,7 +170,7 @@ uint16_t hb_ir_key_slot(ir_stream_t *st, const char *grp, const char *chn,
         strcmp(st->keys[i].grp, grp) == 0 && strcmp(st->keys[i].chn, chn) == 0)
       return (uint16_t)i;
   }
-  if (st->key_count >= IR_MAX_KEYED) return 0xFFFF;
+  if (st->key_count >= IR_MAX_KEYED) return IR_NO_KEY_SLOT;
   int idx = st->key_count++;
   snprintf(st->keys[idx].grp, sizeof(st->keys[idx].grp), "%s", grp);
   snprintf(st->keys[idx].chn, sizeof(st->keys[idx].chn), "%s", chn);
@@ -269,10 +265,9 @@ int hb_ir_classify_pmp_role(const char *grp, const char *sub,
   if (dir_out != NULL) *dir_out = 0;
   if (!is_pmp_group(grp)) return IR_ROLE_SKIP;
   if (include_energy && is_pmp_cpu_power_channel(sub, chn)) {
-    if (dir_out != NULL) *dir_out = 0;
     return IR_ROLE_PMP_CPU_POWER;
   }
-  if (is_amcc_dcs_bw_channel(sub, chn)) {
+  if (strcmp(sub, "DCS BW") == 0) {
     int d = amcc_dcs_bw_direction(chn);
     if (d != 0) {
       if (dir_out != NULL) *dir_out = (uint8_t)d;
@@ -301,13 +296,6 @@ int hb_ir_classify_pmp_role(const char *grp, const char *sub,
   return IR_ROLE_SKIP;
 }
 
-static CFIndex ir_chan_array_count(CFDictionaryRef chans) {
-  if (chans == NULL) return 0;
-  CFArrayRef arr =
-      (CFArrayRef)CFDictionaryGetValue(chans, CFSTR("IOReportChannels"));
-  return arr ? CFArrayGetCount(arr) : 0;
-}
-
 static CFDictionaryRef ir_dict_from_kept(CFMutableArrayRef kept) {
   CFMutableDictionaryRef out = CFDictionaryCreateMutable(
       kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks,
@@ -332,8 +320,7 @@ CFDictionaryRef hb_ir_filter_main_channels(CFDictionaryRef raw) {
   uint8_t *roles = (uint8_t *)calloc((size_t)n, sizeof(uint8_t));
   if (roles == NULL) return NULL;
 
-  int hasEComplex = 0, hasECores = 0, hasMCores = 0, hasSCores = 0;
-  int hasPComplex = 0, hasPCores = 0, hasSComplex = 0;
+  int hasEComplex = 0, hasMCores = 0, hasSCores = 0, hasPComplex = 0;
   CFStringRef lastGrp = NULL;
   char grp[64];
   char sub[96];
@@ -360,28 +347,13 @@ CFDictionaryRef hb_ir_filter_main_channels(CFDictionaryRef raw) {
       hb_cf_to_cstr(hb_ir_api.ChannelGetSubGroup(ch), sub, sizeof(sub));
     }
     hb_cf_to_cstr(hb_ir_api.ChannelGetChannelName(ch), chn, sizeof(chn));
-    int role = IR_ROLE_SKIP;
-    if (isCpu) {
-      if (strcmp(sub, "CPU Complex Performance States") == 0 ||
-          strcmp(sub, "CPU Core Performance States") == 0) {
-        role = ir_cpu_role(chn);
-        switch (role) {
-          case IR_ROLE_CPU_E_COMPLEX: hasEComplex = 1; break;
-          case IR_ROLE_CPU_E_CORES: hasECores = 1; break;
-          case IR_ROLE_CPU_M_CORES: hasMCores = 1; break;
-          case IR_ROLE_CPU_S_CORES: hasSCores = 1; break;
-          case IR_ROLE_CPU_P_COMPLEX: hasPComplex = 1; break;
-          case IR_ROLE_CPU_P_CORES: hasPCores = 1; break;
-          case IR_ROLE_CPU_S_COMPLEX: hasSComplex = 1; break;
-          default: break;
-        }
-      }
-    } else if (isGpu) {
-      if (strcmp(sub, "GPU Performance States") == 0 &&
-          strcmp(chn, "GPUPH") == 0)
-        role = IR_ROLE_GPU_GPUPH;
-    } else {
-      role = hb_ir_classify_main_role(grp, "", chn, NULL);
+    int role = hb_ir_classify_main_role(grp, sub, chn, NULL);
+    switch (role) {
+      case IR_ROLE_CPU_E_COMPLEX: hasEComplex = 1; break;
+      case IR_ROLE_CPU_M_CORES: hasMCores = 1; break;
+      case IR_ROLE_CPU_S_CORES: hasSCores = 1; break;
+      case IR_ROLE_CPU_P_COMPLEX: hasPComplex = 1; break;
+      default: break;
     }
     roles[i] = (uint8_t)role;
   }
@@ -395,19 +367,28 @@ CFDictionaryRef hb_ir_filter_main_channels(CFDictionaryRef raw) {
   for (CFIndex i = 0; i < n; i++) {
     int keep = 0;
     switch (roles[i]) {
-      case IR_ROLE_CPU_E_COMPLEX: keep = hasEComplex; break;
-      case IR_ROLE_CPU_E_CORES: keep = (!hasEComplex && hasECores); break;
-      case IR_ROLE_CPU_M_CORES: keep = hasMCores; break;
-      case IR_ROLE_CPU_S_CORES: keep = hasSCores; break;
-      case IR_ROLE_CPU_P_COMPLEX: keep = (!hasMCores && !hasSCores); break;
+      case IR_ROLE_CPU_E_COMPLEX:
+      case IR_ROLE_CPU_M_CORES:
+      case IR_ROLE_CPU_S_CORES:
+        keep = 1;
+        break;
+      case IR_ROLE_CPU_E_CORES:
+        keep = !hasEComplex;
+        break;
+      case IR_ROLE_CPU_P_COMPLEX:
+        keep = (!hasMCores && !hasSCores);
+        break;
       case IR_ROLE_CPU_P_CORES:
-        keep = (!hasMCores && !hasPComplex && hasPCores);
+        keep = (!hasMCores && !hasPComplex);
         break;
       case IR_ROLE_CPU_S_COMPLEX:
-        keep = (!hasSCores && !hasPComplex && hasSComplex);
+        keep = (!hasSCores && !hasPComplex);
         break;
-      case IR_ROLE_SKIP: break;
-      default: keep = 1; break; // GPU GPUPH, Energy Model/Counters, AMC Stats
+      case IR_ROLE_SKIP:
+        break;
+      default:
+        keep = 1; // GPU GPUPH, Energy Model/Counters, AMC Stats
+        break;
     }
     if (keep) {
       CFDictionaryRef ch = (CFDictionaryRef)CFArrayGetValueAtIndex(arr, i);
@@ -483,7 +464,9 @@ static int ir_merge_group(CFMutableDictionaryRef *merged, const char *name) {
   CFRelease(grp);
   if (d == NULL) return 0;
   int ok = 0;
-  if (ir_chan_array_count(d) > 0) {
+  CFArrayRef arr =
+      (CFArrayRef)CFDictionaryGetValue(d, CFSTR("IOReportChannels"));
+  if (arr != NULL && CFArrayGetCount(arr) > 0) {
     if (*merged == NULL) {
       *merged = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, d);
     } else {
@@ -687,6 +670,4 @@ CFMutableDictionaryRef hb_ir_copy_with_clpc(CFDictionaryRef channels) {
   CFRelease(added);
   return result;
 }
-
-// (Channel set is built by hb_ir_copy_all_raw + filters in hb_ir_ensure.)
 

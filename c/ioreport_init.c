@@ -10,7 +10,6 @@
 #include <string.h>
 
 hemotop_ir_api_t hb_ir_api;
-mach_timebase_info_data_t hb_tb;
 hemotop_ir_state_t hb_ir_state = {.ane_svc_count = -1};
 
 // ---- pmgr frequency tables --------------------------------------------------
@@ -274,6 +273,32 @@ static int ir_resolve_api(void) {
   return 0;
 }
 
+// Takes ownership of `dict` (releases it on failure; stores it in `st` on
+// success). Returns 1 when the subscription is live.
+static int ir_try_subscribe(CFMutableDictionaryRef dict, ir_stream_t *st,
+                            int is_pmp, int include_energy) {
+  if (dict == NULL) return 0;
+  CFMutableDictionaryRef subsystem = NULL;
+  hemotop_ir_sub_t sub =
+      hb_ir_api.CreateSubscription(NULL, dict, &subsystem, 0, NULL);
+  if (sub == NULL) {
+    if (subsystem != NULL) CFRelease(subsystem);
+    CFRelease(dict);
+    return 0;
+  }
+  st->sub = sub;
+  st->channels = dict;
+  st->subbed = subsystem;
+  st->entries = NULL;
+  st->count = 0;
+  st->is_pmp = is_pmp;
+  st->include_energy = include_energy;
+  st->have_prev = 0;
+  st->prev_time = 0;
+  st->key_count = 0;
+  return 1;
+}
+
 int hb_ir_ensure(void) {
   if (hb_ir_state.ready) return 0;
   if (hb_ir_state.failed) return -1;
@@ -284,7 +309,7 @@ int hb_ir_ensure(void) {
       return -1;
     }
   }
-  if (hb_tb.denom == 0) mach_timebase_info(&hb_tb);
+  hb_ensure_timebase();
 
   CFDictionaryRef raw = hb_ir_copy_all_raw();
   if (raw == NULL) {
@@ -302,78 +327,23 @@ int hb_ir_ensure(void) {
   // Try subscribing with the synthetic AppleCLPC energy channels (CPU Energy +
   // ANE only) first; if the OS refuses them, fall back to the plain set.
   CFMutableDictionaryRef withClpc = hb_ir_copy_with_clpc(mainBase);
-  CFMutableDictionaryRef mainChosen = NULL;
-  CFMutableDictionaryRef mainSubbed = NULL;
-  hemotop_ir_sub_t mainSub = NULL;
-  int clpcSubOk = 0;
-  if (withClpc != NULL) {
-    CFMutableDictionaryRef subsystem = NULL;
-    hemotop_ir_sub_t sub =
-        hb_ir_api.CreateSubscription(NULL, withClpc, &subsystem, 0, NULL);
-    if (sub != NULL) {
-      mainSub = sub;
-      mainSubbed = subsystem;
-      mainChosen = withClpc;
-      clpcSubOk = 1;
-    } else {
-      if (subsystem != NULL) CFRelease(subsystem);
-      CFRelease(withClpc);
-    }
-  }
-  if (mainSub == NULL) {
-    CFMutableDictionaryRef subsystem = NULL;
-    hemotop_ir_sub_t sub =
-        hb_ir_api.CreateSubscription(NULL, mainBase, &subsystem, 0, NULL);
-    if (sub != NULL) {
-      mainSub = sub;
-      mainSubbed = subsystem;
-      mainChosen = mainBase;
-    } else {
-      if (subsystem != NULL) CFRelease(subsystem);
-      CFRelease(mainBase);
-    }
-  }
-  if (mainChosen != NULL && mainChosen != mainBase) CFRelease(mainBase);
-  if (mainSub == NULL) {
+  int clpcSubOk = ir_try_subscribe(withClpc, &hb_ir_state.main, 0, 0);
+  if (clpcSubOk) {
+    CFRelease(mainBase);
+  } else if (!ir_try_subscribe(mainBase, &hb_ir_state.main, 0, 0)) {
     CFRelease(raw);
     hb_ir_state.failed = 1;
     return -1;
   }
-  hb_ir_state.main.sub = mainSub;
-  hb_ir_state.main.channels = mainChosen;
-  hb_ir_state.main.subbed = mainSubbed;
-  hb_ir_state.main.is_pmp = 0;
-  hb_ir_state.main.entries = NULL;
-  hb_ir_state.main.count = 0;
-  hb_ir_state.main.have_prev = 0;
-  hb_ir_state.main.prev_time = 0;
-  hb_ir_state.main.key_count = 0;
 
   // Separate PMP subscription (heavy provider; sampled every 2nd tick).
   // Only include PMP "Energy" CPU histograms when CLPC CPU Energy is absent.
   int pmpHasAneUtil = 0;
+  int pmpIncludeEnergy = clpcSubOk ? 0 : 1;
   CFMutableDictionaryRef pmpDict = (CFMutableDictionaryRef)hb_ir_filter_pmp_channels(
-      raw, clpcSubOk ? 0 : 1, &pmpHasAneUtil);
-  if (pmpDict != NULL) {
-    CFMutableDictionaryRef subsystem = NULL;
-    hemotop_ir_sub_t sub =
-        hb_ir_api.CreateSubscription(NULL, pmpDict, &subsystem, 0, NULL);
-    if (sub != NULL) {
-      hb_ir_state.pmp.sub = sub;
-      hb_ir_state.pmp.channels = pmpDict;
-      hb_ir_state.pmp.subbed = subsystem;
-      hb_ir_state.pmp.is_pmp = 1;
-      hb_ir_state.pmp.entries = NULL;
-      hb_ir_state.pmp.count = 0;
-      hb_ir_state.pmp.have_prev = 0;
-      hb_ir_state.pmp.prev_time = 0;
-      hb_ir_state.pmp.key_count = 0;
-      hb_ir_state.pmp_ready = 1;
-    } else {
-      if (subsystem != NULL) CFRelease(subsystem);
-      CFRelease(pmpDict);
-    }
-  }
+      raw, pmpIncludeEnergy, &pmpHasAneUtil);
+  hb_ir_state.pmp_ready =
+      ir_try_subscribe(pmpDict, &hb_ir_state.pmp, 1, pmpIncludeEnergy);
   CFRelease(raw);
 
   load_frequency_tables();
@@ -431,7 +401,7 @@ int hb_ir_table_build(ir_stream_t *st, CFDictionaryRef sample) {
   for (int i = 0; i < count; i++) {
     CFDictionaryRef item = (CFDictionaryRef)CFArrayGetValueAtIndex(arr, i);
     ir_ch_entry_t *e = &st->entries[i];
-    e->key_slot = 0xFFFF;
+    e->key_slot = IR_NO_KEY_SLOT;
     if (item == NULL) continue;
     char grp[64], sub[96], chn[256];
     grp[0] = '\0';
@@ -443,7 +413,7 @@ int hb_ir_table_build(ir_stream_t *st, CFDictionaryRef sample) {
     hb_cf_to_cstr(hb_ir_api.ChannelGetChannelName(item), chn, sizeof(chn));
     uint8_t dir = 0;
     int role = st->is_pmp
-                   ? hb_ir_classify_pmp_role(grp, sub, chn, 1, &dir)
+                   ? hb_ir_classify_pmp_role(grp, sub, chn, st->include_energy, &dir)
                    : hb_ir_classify_main_role(grp, sub, chn, &dir);
     if (role == IR_ROLE_SKIP) continue;
     e->role = (uint8_t)role;
@@ -577,8 +547,6 @@ int hb_ir_table_build(ir_stream_t *st, CFDictionaryRef sample) {
       e->key_slot = hb_ir_key_slot(st, grp, chn, 1, dir);
     } else if (role == IR_ROLE_PMP_CPU_POWER) {
       e->key_slot = hb_ir_key_slot(st, grp, chn, 2, 0);
-    } else if (role == IR_ROLE_PMP_ANE_UTIL) {
-      hb_ir_state.has_ane_util = 1;
     }
   }
   return 1;
